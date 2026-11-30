@@ -2618,6 +2618,105 @@ static void test_meter_meta()
    }
 }
 
+/* 「选择保存文件」在有已采数据时的那一步 (ScanLog 层): 复制旧文件、把写出句柄切到新文件,
+ * 旧文件一个字节不动。控制器的"运行中拒绝 / 没有当前文件"两条另测。 */
+static void test_scanlog_saveas()
+{
+   caseBegin("scanlog: 另存为 —— 旧文件不动, 之后写新文件");
+
+   QTemporaryDir dir;
+   check(dir.isValid(), "temp dir");
+
+   const QString old_path = dir.filePath(QStringLiteral("old.csv"));
+   const QString new_path = dir.filePath(QStringLiteral("sub/new.csv"));
+
+   Params p;
+   ScanLog log;
+   QString err;
+   check(log.beginNew(old_path, p, QStringLiteral("2026-09-17T10:00:00"), 3,
+                      QStringList(), &err), "beginNew", err.toStdString());
+
+   const std::vector<Point> plan = buildPlan(p);
+   for (int i = 0; i < 3; i++)
+   {
+      Row r;
+      r.index      = i;
+      r.pt         = plan[(size_t)i];
+      r.watts      = 1.0 + (double)i;
+      r.ok         = true;
+      r.unix_ms    = 1000 + i;
+      r.elapsed_ms = i * 100;
+      check(log.append(r), "append", log.lastError().toStdString());
+   }
+
+   auto slurp = [](const QString &path, QByteArray *out) {
+      QFile f(path);
+      if (!f.open(QIODevice::ReadOnly))
+         return false;
+      *out = f.readAll();
+      return true;
+   };
+
+   QByteArray before;
+   check(slurp(old_path, &before), "read old before");
+
+   /* 复制这一刻源句柄**开着** (真机上就是如此) */
+   check(log.copyTo(new_path, &err), "copyTo", err.toStdString());
+   check(log.path() == new_path, "写出路径切到新文件", log.path().toStdString());
+   check(log.isOpen(), "新文件的句柄是开着的");
+
+   QByteArray copy;
+   check(slurp(new_path, &copy), "read new");
+   check(copy == before, "新文件是旧的逐字节复制 (表头 + 数据行)");
+
+   /* 之后追加的行走到新文件; 旧文件一个字节都不变 */
+   Row r;
+   r.index      = 3;
+   r.pt         = plan[3];
+   r.watts      = 4.0;
+   r.ok         = true;
+   r.unix_ms    = 1003;
+   r.elapsed_ms = 300;
+   check(log.append(r), "append after copy", log.lastError().toStdString());
+   log.close();
+
+   QByteArray old_after, new_after;
+   check(slurp(old_path, &old_after), "read old after");
+   check(slurp(new_path, &new_after), "read new after");
+   check(old_after == before, "旧文件一个字节没动");
+   check(new_after.startsWith(copy), "新文件保留复制过来的前缀");
+   check(new_after.size() > copy.size(), "新文件多了刚追加的那一行");
+
+   /* 同一个路径是空动作: 不复制、不重开, 文件也不变 */
+   ScanLog same;
+   check(same.beginAppend(new_path, &err), "reopen new", err.toStdString());
+   QByteArray same_before;
+   check(slurp(new_path, &same_before), "read before same-path");
+   check(same.copyTo(new_path, &err), "same path accepted", err.toStdString());
+   check(same.isOpen(), "same path 不关句柄");
+   QByteArray same_after;
+   check(slurp(new_path, &same_after), "read after same-path");
+   check(same_after == same_before, "same path 不动文件");
+
+   /* 目标已存在时覆盖成完整副本 (QSaveFile 提交), 不是追加也不是留半份 */
+   const QString overwrite = dir.filePath(QStringLiteral("overwrite.csv"));
+   QFile seed(overwrite);
+   check(seed.open(QIODevice::WriteOnly), "seed overwrite target");
+   seed.write("junk");
+   seed.close();
+   check(same.copyTo(overwrite, &err), "overwrite existing target", err.toStdString());
+   QByteArray ow, now;
+   check(slurp(overwrite, &ow), "read overwrite");
+   check(slurp(new_path, &now), "read new after overwrite");
+   check(ow == now, "目标已存在时被完整覆盖");
+
+   /* 没有已打开的文件: 明确拒绝, 不是静默成功 */
+   ScanLog empty;
+   check(!empty.copyTo(dir.filePath(QStringLiteral("x.csv")), &err),
+         "没有当前文件 -> 拒绝");
+   check(!err.isEmpty(), "而且带一句原因");
+}
+
 static void test_arrive()
 {
    caseBegin("arrive: 到位判据");
@@ -3022,6 +3121,61 @@ static void test_run()
       /* flags 要进 CSV 的一列, 逗号会把列数撑开 */
       check(want.find(',') == std::string::npos, "那句 flags 里没有逗号");
    }
+}
+
+/* 控制器那一层: 运行中拒绝; 没有当前文件时只回"窗口换路径即可"; 中止之后复制并切句柄。 */
+static void test_saveas_controller()
+{
+   caseBegin("saveas: 运行中拒绝, 没有当前文件只换路径, 中止后可复制");
+
+   QTemporaryDir dir;
+   check(dir.isValid(), "temp dir");
+
+   Rig rig;
+   rig.ctrl.setParams(Rig::smallParams());
+   rig.ctrl.rebuildPlan();
+
+   QString err;
+   const QString csv = dir.filePath(QStringLiteral("run.csv"));
+   check(rig.startScan(csv, &err), "start", err.toStdString());
+
+   bool copied = true;
+   check(!rig.ctrl.saveAs(dir.filePath(QStringLiteral("while_running.csv")), &copied, &err),
+         "运行中拒绝");
+   check(!copied, "运行中不复制");
+   check(rig.ctrl.csvPath() == csv, "运行中路径不变");
+   check(!QFile::exists(dir.filePath(QStringLiteral("while_running.csv"))),
+         "运行中一个新文件都没建");
+
+   rig.ctrl.abort(QStringLiteral("测试"));
+   check(!rig.ctrl.running(), "中止之后不再运行");
+
+   copied = false;
+   const QString copy = dir.filePath(QStringLiteral("copy.csv"));
+   check(rig.ctrl.saveAs(copy, &copied, &err), "中止后另存", err.toStdString());
+   check(copied, "确实复制了");
+   check(rig.ctrl.csvPath() == copy, "当前文件切到新名字");
+
+   /* 目标是当前文件时, 「开始扫描」必须被拒: 否则 beginNew 会把它刚复制出来的内容截断 */
+   QFile cf(copy);
+   check(cf.open(QIODevice::ReadOnly), "read copy");
+   const QByteArray copy_before = cf.readAll();
+   cf.close();
+
+   check(!rig.startScan(copy, &err), "目标是当前文件 -> 拒绝");
+   check(err.contains(QStringLiteral("另选")), "理由指向另选文件名", err.toStdString());
+
+   QFile cf2(copy);
+   check(cf2.open(QIODevice::ReadOnly), "read copy after refusal");
+   check(cf2.readAll() == copy_before, "拒绝之后文件一个字节没动");
+   cf2.close();
+
+   /* 按「新建测试」把当前文件放掉之后, 再按这个按钮只是"换下一轮的路径" */
+   check(rig.ctrl.newFile(&err), "newFile", err.toStdString());
+   copied = true;
+   check(rig.ctrl.saveAs(dir.filePath(QStringLiteral("next.csv")), &copied, &err),
+         "没有当前文件也算成功");
+   check(!copied, "但没有东西可复制");
 }
 
 /* ---------------------------------------------------------------- 连续行进: 跑状态机 */
@@ -10039,6 +10193,7 @@ int main(int argc, char **argv)
    test_resumeload();
    test_arrive();
    test_run();
+   test_saveas_controller();
    test_onfly_run();
    test_spiral_plan();
    test_spiral_legs();
@@ -10063,6 +10218,7 @@ int main(int argc, char **argv)
    test_autorecover();
    test_meter_sources();
    test_meter_meta();
+   test_scanlog_saveas();
    test_meterlog();
    test_ophir();
    test_runlog_write_parse();

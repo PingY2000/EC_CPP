@@ -2545,7 +2545,10 @@ QWidget *ScanWindow::buildParamPanel()
                /* 输出路径与它那个「…」: 句柄已经按装载那条开着。**控件 2026-09-30 起摆在
                 * 「扫描控制」那一框里**, 而这两条留在这张表不动 —— 表里收的是指针 (见上面) */
                GateItem{ m_edCsv,      true,  false, true },
-               GateItem{ m_btnCsv,     true,  false, true },
+               /* 「选择保存文件」在装载态**不锁**: 它现在还能把当前那份复制成新名字并把
+                * 写出句柄切过去 (ScanController::saveAs)。路径框本身照旧锁着 —— 装载态要改的
+                * 不是"往哪写"那个字符串, 而是"写的那份文件"本身, 这一层由这个按钮代劳 */
+               GateItem{ m_btnCsv,     true,  false },
                GateItem{ m_btnDef,     true,  false, true },   /* 恢复默认: 一按就是几何全变 */
             });
 
@@ -2603,6 +2606,11 @@ QWidget *ScanWindow::buildScanPanel()
    m_edCsv = new QLineEdit(box);
    m_edCsv->setPlaceholderText(QStringLiteral("scan_out/scan_yyyyMMdd_HHmmss.csv"));
    m_btnCsv = new QPushButton(QStringLiteral("选择保存文件"), box);
+   /* 两句话: 有数据时是"另存为"; 没有数据时只是选下一轮的输出文件。第二句说的是保护 ——
+    * 另存之后按「开始扫描」会被 ScanController::start 拒绝 (目标是当前文件), 不会截断它。 */
+   m_btnCsv->setToolTip(QStringLiteral(
+      "有已采数据时, 复制到所选文件并切换为当前文件。\n"
+      "当前文件不会被新一轮扫描覆盖。"));
    /* **按钮由「…」改成文字, 行为一个字没动** (2026-10-08)。用户原话:
     * 「我的意思是改为选择保存文件 按钮功能不需要改变」。
     *
@@ -3862,8 +3870,28 @@ void ScanWindow::onBrowseCsv()
    if (f.isEmpty())
       return;
 
+   /* 有已采数据时这一步是「另存为」: 复制到 f, 并把写出句柄切过去 (旧文件不动)。
+    * 没有当前文件时 saveAs 只回 copied=false, 窗口照旧只换路径。
+    *
+    * 装载态也走得到这儿 (按钮不锁, 路径框锁): 「继续」要追加的是**句柄**指向的那份文件,
+    * 只改路径框会让屏幕上的名字与真正写入的文件对不上。 */
+   bool copied = false;
+   QString err;
+   if (!m_ctl->saveAs(f, &copied, &err))
+   {
+      hint(err, true);
+      refresh();
+      return;
+   }
+
    m_edCsv->setText(QDir::toNativeSeparators(f));
    m_last_dir = QFileInfo(f).absolutePath();
+
+   if (copied)
+   {
+      hint(QStringLiteral("已另存为: %1。").arg(shortPath(f)), false);
+      refresh();
+   }
 }
 
 /* ---------------------------------------------------------------- 总线操作 */

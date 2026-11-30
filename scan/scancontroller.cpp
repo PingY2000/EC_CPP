@@ -263,6 +263,33 @@ bool ScanController::newFile(QString *err)
    return true;
 }
 
+bool ScanController::saveAs(const QString &new_path, bool *copied, QString *err)
+{
+   if (copied != nullptr)
+      *copied = false;
+
+   /* 运行中 (含暂停) 路径本来就是锁着的; 这里是第二道 —— 文件正被追加, 复制到的会是
+    * 那一刻的快照, 而且切换句柄会与正在走的点抢 */
+   if (running())
+      return fail(err, QStringLiteral("扫描进行中, 无法另存。"));
+
+   /* 没有当前文件: 全新一份, 或者按过「新建测试」(它 close() 了句柄, 但 path() 还留着
+    * 上一次那个字符串)。判据用 isOpen(), 不是 path().isEmpty()。窗口只需换路径 */
+   if (!m_log.isOpen())
+      return true;
+
+   QString e;
+   if (!m_log.copyTo(new_path, &e))
+      return fail(err, e);
+
+   if (copied != nullptr)
+      *copied = true;
+
+   /* 名字是用户明确选的, 不该被"跑完一轮自动换名"那条路再改掉 */
+   m_stale_csv_name = false;
+   return true;
+}
+
 bool ScanController::takeStaleCsvName()
 {
    const bool v = m_stale_csv_name;
@@ -603,6 +630,13 @@ bool ScanController::start(const QString &csv_path, QString *err)
     * 都在 (「新建 CSV」是这一轮新加的, 不指望读这句话的人已经知道它) */
    if (loaded())
       return fail(err, QStringLiteral("已打开一份 CSV, 请先「中止」。"));
+
+   /* 目标是**当前正开着的那份文件**: 下面 beginNew 会 Truncate, 把已有数据当场清掉。
+    * 界面的正常路径靠"跑完/中止之后自动换时间戳名"避开这一下; 而「选择保存文件」在
+    * 有数据时故意把路径留在新名字上 (另存为), 所以这一道必须有 —— 不然用户按「开始扫描」
+    * 就会把刚复制出来的那份截断。要接着写请走「继续」, 要新开一份请另选文件名。 */
+   if (m_log.isCurrent(csv_path))
+      return fail(err, QStringLiteral("当前文件已有数据, 请另选文件名。"));
 
    /* 用 runError() 而不是 paramsError(): 这一按就是要开动, 连续行进走得起来才能建文件
     * (查在 m_log.close()/beginNew 之前, 被拒时不截断已有文件) */

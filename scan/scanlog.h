@@ -45,11 +45,23 @@ public:
    /* 续写: 文件必须已存在, 不重写表头 (表头记的是那一轮的几何参数) */
    bool beginAppend(const QString &path, QString *err);
 
+   /* 有已写出的文件时, 把它**原样复制**到 new_path, 并把写出句柄切到新文件 (追加)。
+    * 用途是「选择保存文件」在有已采数据时执行「另存为」: 旧文件不动, 之后的 append() 写新文件。
+    *
+    * 目标已存在会被覆盖 (界面的保存对话框已经问过); 复制经 QSaveFile, 失败时目标要么是旧的、
+    * 要么根本没被提交。复制成功但**重开**失败时回滚到原文件 (两边的数据都还在)。
+    * 同一个路径是空动作 (不复制、不重开)。没有已打开的文件 -> false + 原因。 */
+   bool copyTo(const QString &new_path, QString *err);
+
    /* 追加一行并立刻 flush。不抛, 失败时返回 false 并把原因留在 lastError() */
    bool append(const Row &r);
 
    void close();
    bool isOpen() const;
+
+   /* path 是否就是当前打开的这一份 (绝对路径比较, Windows 不区分大小写)。没打开 -> false。
+    * 新一轮 start() 用它挡住"把正在写的那份当场截断"; copyTo() 用它判同一个路径。 */
+   bool isCurrent(const QString &path) const;
 
    QString path() const      { return m_path; }
    QString lastError() const { return m_err; }

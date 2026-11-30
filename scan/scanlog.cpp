@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 namespace scan {
 
@@ -92,6 +93,109 @@ bool ScanLog::beginAppend(const QString &path, QString *err)
 
    m_path = path;
    return true;
+}
+
+bool ScanLog::copyTo(const QString &new_path, QString *err)
+{
+   if (m_f == nullptr || !m_f->isOpen())
+   {
+      m_err = QStringLiteral("当前没有打开的文件。");
+      if (err) *err = m_err;
+      return false;
+   }
+   if (new_path.isEmpty())
+   {
+      m_err = QStringLiteral("未指定文件名。");
+      if (err) *err = m_err;
+      return false;
+   }
+
+   /* 同一个文件是空动作。只比绝对路径, 不要求目标已存在 —— 两边都只是路径 */
+   if (isCurrent(new_path))
+      return true;
+
+   /* 每一行都已经 append() 时 flush 过; 这里再 flush 一次, 保证第二个句柄读到的就是全部 */
+   if (!m_f->flush())
+   {
+      m_err = QStringLiteral("刷新当前文件失败: %1。").arg(m_f->errorString());
+      if (err) *err = m_err;
+      return false;
+   }
+
+   const QDir dir = QFileInfo(new_path).absoluteDir();
+   if (!dir.exists() && !dir.mkpath(QStringLiteral(".")))
+   {
+      m_err = QStringLiteral("新建目录失败: %1。").arg(QDir::toNativeSeparators(dir.absolutePath()));
+      if (err) *err = m_err;
+      return false;
+   }
+
+   /* 用 QSaveFile 复制: 写临时文件 + 提交时替换。失败时目标不会被留成半份
+    * (覆盖已有文件也一样)。源文件由 m_f 开着写; 同一个进程再开一个只读句柄是允许的
+    * (Qt 的 Windows 文件共享模式), 自检里钉了"复制期间源句柄一直开着"这一条。 */
+   QFile src(m_path);
+   if (!src.open(QIODevice::ReadOnly))
+   {
+      m_err = QStringLiteral("读取当前文件失败: %1。").arg(src.errorString());
+      if (err) *err = m_err;
+      return false;
+   }
+
+   QSaveFile dst(new_path);
+   if (!dst.open(QIODevice::WriteOnly))
+   {
+      m_err = QStringLiteral("打开新文件失败: %1。").arg(dst.errorString());
+      if (err) *err = m_err;
+      return false;
+   }
+
+   while (!src.atEnd())
+   {
+      const QByteArray chunk = src.read(1 << 20);
+      if (chunk.isEmpty())
+      {
+         if (src.error() != QFileDevice::NoError)
+         {
+            m_err = QStringLiteral("读取当前文件失败: %1。").arg(src.errorString());
+            dst.cancelWriting();
+            if (err) *err = m_err;
+            return false;
+         }
+         break;
+      }
+      if (dst.write(chunk) != chunk.size())
+      {
+         m_err = QStringLiteral("写新文件失败: %1。").arg(dst.errorString());
+         dst.cancelWriting();
+         if (err) *err = m_err;
+         return false;
+      }
+   }
+
+   if (!dst.commit())
+   {
+      m_err = QStringLiteral("保存新文件失败: %1。").arg(dst.errorString());
+      if (err) *err = m_err;
+      return false;
+   }
+
+   /* 复制成功, 把写出句柄切到新文件。beginAppend 会先 close() 旧句柄; 新文件打不开就
+    * 回滚到原文件 —— 两份数据都还在, 这里不能把唯一能写的句柄留在半路上。 */
+   const QString old_path = m_path;
+   QString e2;
+   if (beginAppend(new_path, &e2))
+   {
+      m_err.clear();
+      return true;
+   }
+
+   QString e3;
+   const bool back = beginAppend(old_path, &e3);
+   m_err = QStringLiteral("切换到新文件失败: %1。").arg(e2);
+   if (!back)
+      m_err += QStringLiteral("; 重新打开原文件也失败: %1。").arg(e3);
+   if (err) *err = m_err;
+   return false;
 }
 
 /* 把最后那半行切掉 (文件末尾没有换行 = 掉电时写了一半)。不切的话续写的下一个
@@ -189,6 +293,23 @@ void ScanLog::close()
 bool ScanLog::isOpen() const
 {
    return m_f != nullptr && m_f->isOpen();
+}
+
+bool ScanLog::isCurrent(const QString &path) const
+{
+   if (m_f == nullptr || !m_f->isOpen() || m_path.isEmpty() || path.isEmpty())
+      return false;
+
+   /* 文件存在时用 canonicalFilePath (相对路径、`..`、大小写都归一);
+    * 目标还不存在时退回绝对路径比较 —— 两份都只是路径, 仍然能判"是不是同一个" */
+   const QFileInfo fa(m_path), fb(path);
+   QString a = fa.canonicalFilePath();
+   QString b = fb.canonicalFilePath();
+   if (a.isEmpty())
+      a = QDir::cleanPath(fa.absoluteFilePath());
+   if (b.isEmpty())
+      b = QDir::cleanPath(fb.absoluteFilePath());
+   return QString::compare(a, b, Qt::CaseInsensitive) == 0;
 }
 
 bool readCsvText(const QString &path, std::string *text, QString *err)
