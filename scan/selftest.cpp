@@ -332,6 +332,11 @@ public:
    /* 每一笔成功读数在基值上再加 n × ramp (n = 第几笔)。缺省 0 = 常数, 既有用例全按常数写;
     * 连续行进那条用它把"每一笔"区分开, 才能断言"一格取的是某一笔, 不是几笔的平均" */
    void setRamp(double r)  { ramp_ = r; }
+   /* 连续行进滞后补偿: 让这一笔假装是 age 毫秒之前量的。>0 时 hasSampleAge() 为真,
+    * MeterLog 会把 sampled() 的 ms 推到"到齐 - age"; 模拟 Ophir 的设备时间戳。 */
+   void setSampleAge(qint64 age) { age_on_ = true; age_ms_ = age; }
+   bool   hasSampleAge() const override { return age_on_; }
+   qint64 lastSampleAgeMs() const override { return age_on_ ? age_ms_ : -1; }
 
    /* 把到期的回包放出去。由 rig 在每个 tick 之后调用 */
    void pump(int64_t now)
@@ -371,6 +376,8 @@ private:
    bool    fail_next_  = false;
    bool    fail_all_   = false;
    double  ramp_       = 0.0;
+   bool    age_on_     = false;
+   qint64  age_ms_     = 0;
 };
 
 /* ---------------------------------------------------------------- 台架 */
@@ -3500,6 +3507,90 @@ static void test_onfly_run()
 }
 
 /* ---------------------------------------------------------------- 由外向内 (环形) */
+
+/* 连续行进的滞后补偿 (2026-12-01): FakeMeter 假装每一笔是 200 ms 之前量的, 于是
+ * MeterLog 把 sampled() 的时刻推到"到齐 - 200"; ScanController 应:
+ *   - 用位置历史把那笔归到**测量时刻**的位置 (CSV pos 在到齐位置的后方);
+ *   - 把格子指针延迟 m_lag_ms, 不提前收格。
+ * 这一步不能只在真机上验: 用 ramp 让每笔值唯一, 再从 CSV 里按值找回原始的到齐位置。 */
+static void test_onfly_lag()
+{
+   caseBegin("onfly: 滞后补偿 —— 采样归到测量时刻, 格子指针延迟");
+
+   QTemporaryDir dir;
+   check(dir.isValid(), "temp dir");
+   const QString csv = dir.filePath(QStringLiteral("onfly_lag.csv"));
+
+   Rig rig;
+   rig.ctrl.setParams(Rig::onFlyParams());
+   rig.ctrl.rebuildPlan();
+   rig.meter.setValue(1.0);
+   rig.meter.setRamp(0.01);       /* 每笔值唯一: 1.01 / 1.02 / … */
+   rig.meter.setSampleAge(200);   /* 假装 200 ms 之前量的 */
+
+   QString err;
+   check(rig.startScan(csv, &err), "start", err.toStdString());
+   check(rig.ctrl.lagCompEnabled(), "源报了年龄 -> 补偿开启");
+
+   check(rig.runToIdle(), "run reaches Done");
+   check(rig.ctrl.state() == ScanController::State::Done, "state is Done");
+   checkEq(rig.ctrl.completedPoints(), 25, "25 cells completed");
+   check(rig.ctrl.lagEstimateMs() > 0, "观测到正的滞后");
+   check(rig.ctrl.lagDelayMs() >= 200, "格子延迟覆盖这个年龄");
+   check(rig.ctrl.lagDelayMs() <= 500, "格子延迟有上限");
+
+   QFile f(csv);
+   check(f.open(QIODevice::ReadOnly | QIODevice::Text), "read csv");
+   const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+   f.close();
+
+   int rows = 0, matched = 0, behind = 0;
+   for (const QString &raw : lines)
+   {
+      QString line = raw;
+      if (line.endsWith(QLatin1Char('\r')))
+         line.chop(1);
+      if (line.isEmpty() || line.startsWith(QLatin1Char('#'))
+          || line.startsWith(QStringLiteral("index,")))
+         continue;
+
+      const QStringList c = line.split(QLatin1Char(','));
+      if (c.size() < 11)
+         continue;
+      const int iy    = c[2].toInt();
+      const double w  = c[7].toDouble();
+      const int ok    = c[8].toInt();
+      const int32_t px = (int32_t)c[10].toLongLong();
+      if (ok != 1)
+         continue;
+      rows++;
+
+      /* 按值找回那一笔在**到齐那一刻**的位置 (fed_hist 记的是到齐位置) */
+      int32_t arrival_x = 0;
+      bool found = false;
+      for (const Rig::FedSample &s : rig.fed_hist)
+      {
+         if (s.st == ScanController::State::Traversing && std::fabs(s.w - w) < 1e-6)
+         {
+            arrival_x = s.pos0;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         continue;
+      matched++;
+
+      /* 偶数行 +X: 测量在到齐**之前**, x 更小; 奇数行 -X 反之. 只要求方向对,
+       * 不钉具体差多少 (历史/步长决定它) */
+      if ((iy % 2 == 0) ? (px < arrival_x) : (px > arrival_x))
+         behind++;
+   }
+
+   check(rows == 25, "CSV 里 25 行 ok=1");
+   check(matched >= 20, "大多数行能按值找回原始采样");
+   check(behind >= matched * 4 / 5, "补偿后的位置在到齐位置的后方 (行进方向)");
+}
 
 /* 两种环形走法 (2026-10-29, docs/scan_sweep.md §55)。三处口径必须逐字一致: buildPlan 的点列、
  * buildSpiralLegs 的切段、spiralStats 的步数/段数。前两者逐格走, 后者按圈数算 —— 这里拿
@@ -10195,6 +10286,7 @@ int main(int argc, char **argv)
    test_run();
    test_saveas_controller();
    test_onfly_run();
+   test_onfly_lag();
    test_spiral_plan();
    test_spiral_legs();
    test_spiral_stats();

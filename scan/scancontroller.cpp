@@ -34,6 +34,10 @@ static bool fail(QString *err, const QString &msg)
    return false;
 }
 
+/* 连续行进滞后补偿的初始格子延迟 (ms)。第一段还没量到年龄时先用它; 之后 noteLag()
+ * 只把 m_lag_ms 往上调 (多等不丢数据, 少等才会把一格提前收掉)。 */
+static const int64_t kLagDefaultMs = 300;
+
 static QString fromStd(const std::string &s)
 {
    return QString::fromStdString(s);
@@ -239,9 +243,14 @@ void ScanController::resetRunState()
    m_legs.clear();
    m_leg_i = 0;
    m_leg_slot = m_leg_slot0 = 0;
-   m_of_have = false;
+   clearOfCands();
    m_of_started = m_of_at_end = m_of_stop_wait = false;
    m_flush_deadline_ms = 0;
+
+   m_lag_on = false;
+   m_lag_ms = 0;
+   m_lag_hist.clear();
+   m_pos_hist.clear();
 
    clearResults();
 
@@ -531,6 +540,13 @@ bool ScanController::armRun(QString *err)
     * 口径 (一个是一笔, 一个是 N 笔平均), 拿去比对反而分不清差在哪。
     * m_is_retest 必须在**这一句之前**置位: retest() 就是这么排的。 */
    m_onfly = onFly(m_run_p) && !m_is_retest;
+   /* 滞后补偿只对连续行进 + 能报设备时间戳的源开。模拟源退回原来的"到齐时刻"逻辑;
+    * 开跑前把历史清空 —— 上一轮的采样/位置不许混进来。 */
+   m_lag_on = m_onfly && m_meter != nullptr && m_meter->hasSampleAge();
+   m_lag_ms = m_lag_on ? kLagDefaultMs : 0;
+   m_lag_hist.clear();
+   m_pos_hist.clear();
+   m_of_cand.clear();
    m_legs.clear();
    if (m_onfly)
    {
@@ -556,7 +572,7 @@ bool ScanController::armRun(QString *err)
    m_leg_i = 0;
    m_leg_slot = m_leg_slot0 = 0;
    m_of_started = m_of_at_end = m_of_stop_wait = false;
-   m_of_have = false;
+   clearOfCands();
    m_flush_deadline_ms = 0;
 
    /* 速度只在这里设一次: 一轮扫描从头到尾一个速度 */
@@ -943,8 +959,9 @@ void ScanController::pause()
     * startPoint(m_cur) 不用改; 这里只记住"从这一格接着走"。 */
    if (m_onfly)
    {
-      m_of_have    = false;
-      m_of_dist    = 0;
+      /* 候选整段丢掉: 停之前采的那些值, 与重走这一段之后采到的候选混在一格,
+       * 分母/位置都对不上。已写出的行不动。 */
+      clearOfCands();
       m_of_started = m_of_at_end = m_of_stop_wait = false;
       m_flush_deadline_ms = 0;
       m_leg_slot0  = m_leg_slot;
@@ -1004,9 +1021,11 @@ void ScanController::abortInternal(const QString &why, bool automatic)
    m_legs.clear();
    m_leg_i = 0;
    m_leg_slot = m_leg_slot0 = 0;
-   m_of_have = false;
+   clearOfCands();
    m_of_started = m_of_at_end = m_of_stop_wait = false;
    m_flush_deadline_ms = 0;
+   /* 滞后统计**留着**: 中止之后界面上还能看到这一次的滞后; 下一轮 armRun 清。
+    * m_lag_on 也不在这里关 —— onTheFly() 已经为假, 状态栏那一句不会显示。 */
 
    m_cur = -1;
 
@@ -1088,13 +1107,13 @@ void ScanController::beginReading()
 
 void ScanController::feedMeterSample(int64_t ms, double watts, bool ok)
 {
-   Q_UNUSED(ms);           /* 用 tick 那条单调钟, 见头文件 */
-
-   /* 连续行进 (2026-10-29, §54): 一格只留**离格中心最近**的那一笔。
+   /* 连续行进 (2026-10-29, §54; 滞后补偿 2026-12-01): 一格只留**离格中心最近**的那一笔。
     *
-    * 位置取的是"这一笔到齐那一刻"的遥测 —— 功率计的响应延迟未知, 而 MeterLog 只报"回来了",
-    * 不报"什么时候量的"。于是在 1 mm/s 量级下这一笔的位置最多偏几十微米, 远小于半格;
-    * 真机上要判断的是现场数据, 这句注释就是那条边界的说明。
+    * 位置: 源能报设备时间戳时 (Ophir), ms 是**测量时刻**, 从位置历史里查那一刻的轴位置;
+    * 否则 (模拟源) 仍取"到齐那一刻"的遥测 —— 原来的行为。
+    *
+    * 候选按**补偿后的位置属于哪一格**存, 而不是"当前格": 滞后意味着这一笔的测量点在
+    * 指针后面, 指针要晚 m_lag_ms 才走到它; 段内每格一份候选 (m_of_cand), 指针走到时再收。
     *
     * ok = false 的一笔直接丢: 那一格没有候选, 收尾时写 ok=false (与逐点停同一个口径)。 */
    if (m_st == State::Traversing)
@@ -1102,48 +1121,62 @@ void ScanController::feedMeterSample(int64_t ms, double watts, bool ok)
       if (!ok)
          return;
 
-      const BusTelem t = m_bus->telemetry();
-      syncOnFlyCell(t);           /* 位置可能已经越过格界, 先追上 */
+      int32_t px = 0, py = 0;
+      int64_t wall_ms = 0;
+      bool have_pos = false;
+      if (m_lag_on && ms > 0)
+         have_pos = posAt(ms, &px, &py, &wall_ms);
+      if (!have_pos)
+      {
+         const BusTelem t = m_bus->telemetry();
+         px = t.ax[0].pos;
+         py = t.ax[1].pos;
+         wall_ms = QDateTime::currentMSecsSinceEpoch();
+      }
+
+      /* 观测到的总年龄: 到齐 (本拍) - 测量时刻. 格子指针的延迟只增 */
+      if (m_lag_on && ms > 0)
+         noteLag(m_now_ms - ms);
+
+      /* 指针也按延迟位置推进 (tick 顶部已做一次; 这里补一次, 采样可能刚跨过格界) */
+      syncOnFlyCellDelayed(m_bus->telemetry());
 
       /* **不能加 `!m_of_started` 这道条件**: 行首那一笔正是在 m_of_started 之前到的,
        * 它既是第 0 格的候选, 也是"可以下发段尾目标了"的信号 (见 tick) */
       if (m_leg_i >= m_legs.size() || m_leg_slot >= m_legs[m_leg_i].size())
          return;
 
-      const Point &pt = m_plan[(size_t)m_legs[m_leg_i][m_leg_slot]];
+      const std::vector<int> &leg = m_legs[m_leg_i];
+      const int slot = ofSlotForPos(leg, px, py);
+      if (slot < 0 || (size_t)slot < m_leg_slot || m_of_cand.size() != leg.size())
+         return;                 /* 不属于本段 / 这一格已经收掉了 */
 
-      /* 中心窗口: 离格中心不超过半格 (+位置容差)。中点分界已经保证"属于这一格", 这一条防的
-       * 是续扫留下的空洞格 —— 那两个待补格之间隔着已采格, 而那个已采格上采的一笔按中点分界
-       * 是"属于"待补格的。没有这一条, 名字叫"中心读数"而值可能取自隔壁半格之外。
-       *
-       * **两轴都查** (2026-10-29, 环形有竖边): 行那两种的 Y 本来就停在格中心 (Moving 已按
-       * 容差到位), 多查一根不影响它们; 竖段上真正起作用的是 Y 这一根。候选距离取两轴的
-       * **较大者** —— 只用 X 的话, 竖段上每一笔的 X 偏差都是 0, 候选永远停在第一笔, 于是
-       * "离中心最近"在竖段上退化成"第一笔"。 */
-      const int64_t halfx = (int64_t)std::llround(resX(m_p) * m_p.pulses_per_unit / 2.0);
-      const int64_t halfy = (int64_t)std::llround(resY(m_p) * m_p.pulses_per_unit / 2.0);
-      const int64_t tol   = (int64_t)posTolPul(m_p);
-      const int64_t dx    = std::abs((int64_t)t.ax[0].pos - (int64_t)pt.x_pul);
-      const int64_t dy    = std::abs((int64_t)t.ax[1].pos - (int64_t)pt.y_pul);
-      if (dx > halfx + tol || dy > halfy + tol)
-         return;
-      const int64_t d = std::max(dx, dy);
+      const Point &pt = m_plan[(size_t)leg[(size_t)slot]];
 
-      /* 段尾那次"停稳之后再等一笔": 这一笔到了, 下一拍就收尾 (见 tick) */
-      m_of_stop_wait = false;
+      /* 中心窗口已由 ofSlotForPos 查过 (两轴都查, 距离取较大者); 这里只算候选距离。
+       * 窗口防的是续扫留下的空洞格 —— 两个待补格之间隔着已采格时, 那一笔按中点分界
+       * "属于"待补格, 但实际值取自隔壁半格之外。 */
+      const int64_t dx = std::abs((int64_t)px - (int64_t)pt.x_pul);
+      const int64_t dy = std::abs((int64_t)py - (int64_t)pt.y_pul);
+      const int64_t d  = std::max(dx, dy);
 
-      if (!m_of_have || d < m_of_dist)
+      OfCand &c = m_of_cand[(size_t)slot];
+      if (!c.have || d < c.dist)
       {
-         m_of_have    = true;
-         m_of_watts   = watts;
-         m_of_dist    = d;
-         m_of_pos[0]  = t.ax[0].pos;
-         m_of_pos[1]  = t.ax[1].pos;
-         /* 与 finishPoint 同一条: 两个时间字段从同一个 QDateTime 来 */
-         const QDateTime now = QDateTime::currentDateTime();
-         m_of_unix_ms = now.toMSecsSinceEpoch();
-         m_of_time    = isoOf(now).toStdString();
+         c.have     = true;
+         c.watts    = watts;
+         c.dist     = d;
+         c.pos[0]   = px;
+         c.pos[1]   = py;
+         c.unix_ms  = wall_ms;
+         /* 与 finishPoint 同一条: 两个时间字段从同一个时刻来 */
+         c.time     = isoOf(QDateTime::fromMSecsSinceEpoch(wall_ms)).toStdString();
       }
+
+      /* 段尾那次"停稳之后再等一笔": 只认**最后一格**那一笔. 指针在位滞后,
+       * "当前格"可能还在最后一格后面 —— 拿它清这一面旗会让段尾提前收. */
+      if ((size_t)slot + 1 == leg.size())
+         m_of_stop_wait = false;
       return;
    }
 
@@ -1286,9 +1319,10 @@ void ScanController::finishRun()
    m_legs.clear();
    m_leg_i = 0;
    m_leg_slot = m_leg_slot0 = 0;
-   m_of_have = false;
+   clearOfCands();
    m_of_started = m_of_at_end = m_of_stop_wait = false;
    m_flush_deadline_ms = 0;
+   /* 滞后统计留到下一轮 armRun 再清: 跑完之后界面/自检还要读这一次的估计值 */
 
    /* 点列清掉 (2026-09-30)。单点重测走完之后 m_order 是 {k} 而 m_ord_i 是 0 (重测那一路
     * 跳过上面那句 m_ord_i++), 于是 pendingPoints() 报 **1** —— 画布左上角那行「N / M 点,
@@ -1334,8 +1368,9 @@ void ScanController::beginTraverse()
    m_leg_slot = m_leg_slot0;
    m_cur      = m_legs[m_leg_i][m_leg_slot];
 
-   m_of_have      = false;
-   m_of_dist      = 0;
+   /* 这一段每格一份候选 (滞后补偿后, 采样可能属于后面的格) */
+   m_of_cand.assign(m_legs[m_leg_i].size(), OfCand{});
+
    m_of_started   = false;
    m_of_at_end    = false;
    m_of_stop_wait = false;
@@ -1434,18 +1469,69 @@ void ScanController::syncOnFlyCell(const BusTelem &t)
       if (dn >= dc)
          break;
 
-      if (!finishOnFlyCell(leg[m_leg_slot], m_of_have))
+      static const OfCand kEmpty;
+      const OfCand &cand = (m_leg_slot < m_of_cand.size()) ? m_of_cand[m_leg_slot] : kEmpty;
+      if (!finishOnFlyCell(leg[m_leg_slot], cand))
          return;
 
       m_leg_slot++;
       m_cur       = leg[m_leg_slot];
-      m_of_have   = false;
-      m_of_dist   = 0;
       m_of_stop_wait = false;
    }
 }
 
-bool ScanController::finishOnFlyCell(int cell, bool have)
+void ScanController::syncOnFlyCellDelayed(const BusTelem &t)
+{
+   if (!m_onfly || !m_lag_on || m_lag_ms <= 0)
+   {
+      syncOnFlyCell(t);
+      return;
+   }
+
+   int32_t x = 0, y = 0;
+   int64_t wall = 0;
+   if (!posAt(m_now_ms - m_lag_ms, &x, &y, &wall))
+   {
+      syncOnFlyCell(t);
+      return;
+   }
+
+   BusTelem td = t;
+   td.ax[0].pos = x;
+   td.ax[1].pos = y;
+   syncOnFlyCell(td);
+}
+
+int ScanController::ofSlotForPos(const std::vector<int> &leg, int32_t px, int32_t py) const
+{
+   if (leg.empty())
+      return -1;
+
+   const int64_t halfx = (int64_t)std::llround(resX(m_p) * m_p.pulses_per_unit / 2.0);
+   const int64_t halfy = (int64_t)std::llround(resY(m_p) * m_p.pulses_per_unit / 2.0);
+   const int64_t tol   = (int64_t)posTolPul(m_p);
+
+   int     best  = -1;
+   int64_t bestd = 0;
+   for (size_t k = 0; k < leg.size(); k++)
+   {
+      const Point &pt = m_plan[(size_t)leg[k]];
+      const int64_t dx = std::abs((int64_t)px - (int64_t)pt.x_pul);
+      const int64_t dy = std::abs((int64_t)py - (int64_t)pt.y_pul);
+      if (dx > halfx + tol || dy > halfy + tol)
+         continue;
+
+      const int64_t d = std::max(dx, dy);
+      if (best < 0 || d < bestd)
+      {
+         best  = (int)k;
+         bestd = d;
+      }
+   }
+   return best;
+}
+
+bool ScanController::finishOnFlyCell(int cell, const OfCand &c)
 {
    if (cell < 0 || (size_t)cell >= m_plan.size())
    {
@@ -1458,23 +1544,23 @@ bool ScanController::finishOnFlyCell(int cell, bool have)
    Row r;
    r.index        = cell;
    r.pt           = pt;
-   r.ok           = have;
-   r.watts        = have ? m_of_watts : 0.0;
+   r.ok           = c.have;
+   r.watts        = c.have ? c.watts : 0.0;
    /* flags 记下"这一行是连续行进采的" —— ok=1 的行从前一律留空, 于是它是唯一能区分
     * "停下采的"与"走过采的"的记号。失败时多一句原因 (不含逗号, 它就是 CSV 的一列) */
-   r.flags        = have ? std::string("onfly")
-                         : std::string("onfly|连续行进未采到");
+   r.flags        = c.have ? std::string("onfly")
+                           : std::string("onfly|连续行进未采到");
    r.spread_x_pul = 0;      /* 没有稳定窗口可量 —— 连续行进不停车, 极差没有意义 */
    r.spread_y_pul = 0;
    r.elapsed_ms   = (m_run_ms >= 0) ? (m_now_ms - m_run_ms) : 0;
 
-   if (have)
+   if (c.have)
    {
-      /* 位置与时刻都取**那一笔采样到齐**的时候, 不是收尾这一刻 */
-      r.pos_x_pul = m_of_pos[0];
-      r.pos_y_pul = m_of_pos[1];
-      r.unix_ms   = m_of_unix_ms;
-      r.time_local = m_of_time;
+      /* 位置与时刻都取**那一笔采样** (补偿后是测量时刻/位置), 不是收尾这一刻 */
+      r.pos_x_pul = c.pos[0];
+      r.pos_y_pul = c.pos[1];
+      r.unix_ms   = c.unix_ms;
+      r.time_local = c.time;
    }
    else
    {
@@ -1498,10 +1584,102 @@ bool ScanController::finishOnFlyCell(int cell, bool have)
    return true;
 }
 
+void ScanController::recordPos(int64_t ms, const BusTelem &t)
+{
+   PosHist h;
+   h.ms      = ms;
+   h.wall_ms = QDateTime::currentMSecsSinceEpoch();
+   h.x       = t.ax[0].pos;
+   h.y       = t.ax[1].pos;
+
+   if (!m_pos_hist.empty() && m_pos_hist.back().ms == ms)
+      m_pos_hist.back() = h;
+   else
+      m_pos_hist.push_back(h);
+
+   while (m_pos_hist.size() > kPosHistMax)
+      m_pos_hist.pop_front();
+}
+
+bool ScanController::posAt(int64_t ms, int32_t *x, int32_t *y, int64_t *wall_ms) const
+{
+   if (m_pos_hist.empty())
+      return false;
+
+   const PosHist &f = m_pos_hist.front();
+   const PosHist &b = m_pos_hist.back();
+   if (ms <= f.ms)
+   {
+      *x = f.x; *y = f.y; if (wall_ms) *wall_ms = f.wall_ms;
+      return true;
+   }
+   if (ms >= b.ms)
+   {
+      *x = b.x; *y = b.y; if (wall_ms) *wall_ms = b.wall_ms;
+      return true;
+   }
+
+   size_t lo = 0, hi = m_pos_hist.size() - 1;
+   while (lo + 1 < hi)
+   {
+      const size_t mid = (lo + hi) / 2;
+      if (m_pos_hist[mid].ms <= ms) lo = mid;
+      else                           hi = mid;
+   }
+
+   const PosHist &a = m_pos_hist[lo];
+   const PosHist &c = m_pos_hist[hi];
+   if (c.ms == a.ms)
+   {
+      *x = a.x; *y = a.y; if (wall_ms) *wall_ms = a.wall_ms;
+      return true;
+   }
+
+   const double f01 = (double)(ms - a.ms) / (double)(c.ms - a.ms);
+   *x = a.x + (int32_t)std::llround(f01 * (double)(c.x - a.x));
+   *y = a.y + (int32_t)std::llround(f01 * (double)(c.y - a.y));
+   if (wall_ms != nullptr)
+      *wall_ms = a.wall_ms + (int64_t)std::llround(f01 * (double)(c.wall_ms - a.wall_ms));
+   return true;
+}
+
+void ScanController::noteLag(int64_t lag_ms)
+{
+   if (lag_ms < 0)    lag_ms = 0;
+   if (lag_ms > 2000) lag_ms = 2000;
+
+   m_lag_hist.push_back(lag_ms);
+   while (m_lag_hist.size() > kLagHistMax)
+      m_lag_hist.pop_front();
+
+   /* 格子指针的延迟只增不减: 多等只是慢一点, 少等会把格提前收掉、丢掉还在路上的采样 */
+   const int64_t want = lag_ms + 50;
+   if (want > m_lag_ms)
+      m_lag_ms = std::min<int64_t>(500, want);
+}
+
+int ScanController::lagEstimateMs() const
+{
+   const size_t n = m_lag_hist.size();
+   if (n == 0)
+      return 0;
+
+   std::vector<int64_t> v(m_lag_hist.begin(), m_lag_hist.end());
+   std::sort(v.begin(), v.end());
+
+   /* p90 (下标 0..n-1); n 已经单独查过 0, 编译器不必再猜 v 的大小 */
+   const size_t idx = (n - 1) * 9 / 10;
+   return (int)v[idx];
+}
+
+void ScanController::clearOfCands()
+{
+   m_of_cand.clear();
+}
+
 void ScanController::advanceLeg()
 {
-   m_of_have      = false;
-   m_of_dist      = 0;
+   clearOfCands();
    m_of_started   = false;
    m_of_at_end    = false;
    m_of_stop_wait = false;
@@ -1530,6 +1708,8 @@ void ScanController::tick(int64_t now_ms)
 
    /* 安全检查每个 tick 都跑, 包括暂停中 —— 暂停时驱动器仍可能报故障或撞限位 */
    const BusTelem t = m_bus->telemetry();
+   recordPos(now_ms, t);   /* 连续行进的滞后补偿要用: 测量时刻 -> 那一刻的轴位置 */
+
    const QString bad = healthProblem(t);
    if (!bad.isEmpty())
    {
@@ -1608,15 +1788,18 @@ void ScanController::tick(int64_t now_ms)
 
    case State::Traversing:
    {
-      /* 位置的账先算: 跨过的格子当场收掉 (那一笔候选已经定了), 槽位只往前走 */
-      syncOnFlyCell(t);
+      /* 位置的账先算: 跨过的格子当场收掉 (那一笔候选已经定了), 槽位只往前走。
+       * 开了滞后补偿时用 "now - m_lag_ms" 的位置推进, 让指针晚一点收格 ——
+       * 采样是测量时刻的位置, 指针追上之前那一格还要为它开着。 */
+      syncOnFlyCellDelayed(t);
       if (m_leg_i >= m_legs.size() || m_legs[m_leg_i].empty())
          return;
 
       /* 行首: 停在中心等第一笔。等到 (或超期) 才下发段尾目标 —— 行内从此不停车 */
       if (!m_of_started)
       {
-         if (m_of_have || m_now_ms >= m_flush_deadline_ms)
+         const bool have0 = (m_leg_slot < m_of_cand.size() && m_of_cand[m_leg_slot].have);
+         if (have0 || m_now_ms >= m_flush_deadline_ms)
             issueTraverseTarget();
          return;
       }
@@ -1652,20 +1835,47 @@ void ScanController::tick(int64_t now_ms)
       }
 
       /* 段尾也停在中心: 再等一笔"停稳之后到齐"的采样 (有上限, 与行首同一条理由)。
+       * 开了滞后补偿时把期限再放宽 m_lag_ms: 段尾那一笔也要等指针追上来。
        * m_of_at_end 防每拍重入 —— 不然每拍都把期限往后推, 永远等不到 */
       if (!m_of_at_end)
       {
          m_of_at_end    = true;
          m_of_stop_wait = true;
          m_flush_deadline_ms = m_now_ms + (int64_t)m_p.meter_timeout_ms
-                             + (int64_t)m_p.meter_interval_ms;
+                             + (int64_t)m_p.meter_interval_ms
+                             + (m_lag_on ? m_lag_ms : 0);
       }
 
-      if (m_of_stop_wait && m_now_ms < m_flush_deadline_ms)
+      const std::vector<int> &leg = m_legs[m_leg_i];
+      const bool at_last = (m_leg_slot + 1 >= leg.size());
+
+      /* 延迟指针还没追到最后一格: 只要期限没到就继续等, 别提前把段收掉 */
+      if (!at_last && m_now_ms < m_flush_deadline_ms)
          return;
 
-      if (!finishOnFlyCell(m_legs[m_leg_i][m_leg_slot], m_of_have))
-         return;                  /* 写失败, 已经 abort */
+      /* 最后一格还没有候选 (它那一笔可能还在滞后路上): 等它到, 或等期限.
+       * 不能只看 m_of_stop_wait —— 行进途中当前格的采样会把它清掉, 而最后一格的值
+       * 还没来; 那样段尾会以一格 ok=0 收尾 (2026-12-01 自检抓到的正是这个). */
+      const bool last_have = (m_leg_slot < m_of_cand.size() && m_of_cand.back().have);
+      if ((m_of_stop_wait || !last_have) && m_now_ms < m_flush_deadline_ms)
+         return;
+
+      /* 期限到仍没追到: 用实际段尾位置把指针推到最后 (中间格用它们自己的候选) */
+      if (!at_last)
+      {
+         BusTelem te = t;
+         syncOnFlyCell(te);
+      }
+
+      /* 把剩下的格逐格收掉. 正常只剩最后一格; 期限到而指针没追上时, 中间格也在这里收. */
+      while (m_leg_slot < leg.size())
+      {
+         static const OfCand kEmpty;
+         const OfCand &c = (m_leg_slot < m_of_cand.size()) ? m_of_cand[m_leg_slot] : kEmpty;
+         if (!finishOnFlyCell(leg[m_leg_slot], c))
+            return;               /* 写失败, 已经 abort */
+         m_leg_slot++;
+      }
       advanceLeg();
       return;
    }

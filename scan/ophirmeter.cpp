@@ -14,7 +14,10 @@
 #include <QThread>
 #include <QWaitCondition>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <deque>
 #include <utility>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -40,6 +43,14 @@ const int k_open_timeout_ms = 12000;
 /* 一个未决的读数请求最多等多久。故意比控制器的 meter_timeout_ms (缺省 2000) 小,
  * 好让先开口的是"设备一直没出新数"而不是控制器那句笼统的"功率计超时" */
 const int k_stale_ms = 1800;
+
+/* 连续行进的滞后补偿 (见 powermeter.h 的 lastSampleAgeMs): GetData 的设备时间戳是
+ * "什么时候量的", 而界面拿到它的墙钟是"什么时候到齐的"。两者的差含一个未知的设备时钟
+ * 原点, 所以这里只报**相对本会话最快到齐那一笔**的动态超出量 (滚动最小值作基准),
+ * 再加一个固定下限盖住轮询 + USB/COM + GUI 排队那一段。它不追求绝对精确: 残余只是一个
+ * 均匀偏移, 而原来要修的是 +X / -X 行方向相反的 0.1~0.4 mm 误差。 */
+const int k_age_floor_ms = 30;
+const int k_age_hist    = 200;
 
 /* Juno+ 是**单通道**设备。手册 Conventions: "For devices with only one channel
  *  <channel> should be 0" */
@@ -259,6 +270,9 @@ struct OphirMeter::Private
     * 就来要读数) 只写日志、不动 stat, 于是这里没有并发写者。 */
    std::function<void(const QString &tag, const QString &body)> log_sink;
    MeterRunStat stat;
+
+   /* 最新一笔有效读数的"动态年龄" (见 powermeter.h)。工作线程写, 界面线程读。 */
+   QAtomicInteger<qint64> last_age_ms {-1};
 };
 
 OphirMeter::OphirMeter(QObject *parent) : PowerMeter(parent), p(new Private)
@@ -386,6 +400,11 @@ OphirInfo OphirMeter::info() const
    return p->info;
 }
 
+qint64 OphirMeter::lastSampleAgeMs() const
+{
+   return p->last_age_ms.loadAcquire();
+}
+
 /* 两个"下一次打开用哪一台"的接口。**必须在 open() 之前设** (工作线程一启动就读它),
  * 形状与 want_wl 那几个待改项一样: 界面写、工作线程读, 用同一把锁。 */
 void OphirMeter::setWantedSerial(const QString &serial)
@@ -439,6 +458,7 @@ bool OphirMeter::open(QString *err)
     * want 是"有没有未决请求", 上一趟那个已经是给上一台设备说的。 */
    p->quit.storeRelease(0);
    p->want.storeRelease(0);
+   p->last_age_ms.storeRelease(-1);   /* 新会话: 上一台/上一趟的年龄不沿用 */
 
    p->thread = QThread::create([this] { runSession(); });
    p->thread->setObjectName(QStringLiteral("ophir-meter"));
@@ -793,6 +813,10 @@ void OphirMeter::runSession()
     * 加 N 次, 看着正常其实是假的 */
    double watermark = -1.0;
 
+   /* 到齐墙钟 - 设备时间戳的滚动窗口 (只由本线程读写)。设备时间戳的**原点**未知, 所以
+    * 取窗口最小值当基准, 报相对它的超出量; 见 k_age_floor_ms 上面那段。 */
+   std::deque<double> raw_age_hist;
+
    /* 设备自己报了滤片状态变化 (status 0x040001), 下一轮开头重读一次 GetFilter。
     * **循环内局部量**: 它只由这一条线程读写, 不跨线程, 所以不进 Private 也不用锁。
     * 置位而不当场重读, 是为了把同一批里来的好几次 0x040001 折成一次 (取数那一趟只看最新的
@@ -883,6 +907,7 @@ void OphirMeter::runSession()
          {
             /* 新流 = 新时间戳, 水位线作废 */
             watermark = -1.0;
+            raw_age_hist.clear();
             logm(QStringLiteral("meter_config_ok | wl=%1 range=%2 mode=%3 filter=%4 add_wl=%5")
                     .arg(info.wl_index).arg(info.range_index)
                     .arg(info.mode_index).arg(info.filter_index).arg(addwl));
@@ -912,6 +937,8 @@ void OphirMeter::runSession()
             /* 配置没成功, 流是停着的: 得开回去, 否则后面每个点都会超时 */
             QString e3;
             const bool restarted = com.startStream(h, k_channel, &e3);
+            if (restarted)
+               raw_age_hist.clear();   /* 新流: 设备时间戳可能从头来, 年龄基准跟着作废 */
 
             /* ★ **这一支故意不动 watermark** (与上面成功那一支不对称), 本轮也**刻意不修** ——
              * 修了就看不到它了。可疑之处写在这里, 由日志去证:
@@ -1019,6 +1046,26 @@ void OphirMeter::runSession()
                if (st == 0)
                {
                   p->want.storeRelease(0);
+                  /* 动态年龄: 到齐墙钟 - 设备时间戳, 以滚动最小值为基准 (见 k_age_floor_ms
+                   * 上面那段)。只报动态部分 + 固定下限; 非有限值就报 -1, 调用方退回
+                   * "到齐时刻"。 */
+                  const double raw = (double)nowMs() - data.timestamps[best];
+                  if (std::isfinite(raw))
+                  {
+                     raw_age_hist.push_back(raw);
+                     if ((int)raw_age_hist.size() > k_age_hist)
+                        raw_age_hist.pop_front();
+                     const double mn = *std::min_element(raw_age_hist.begin(), raw_age_hist.end());
+                     double age = raw - mn + (double)k_age_floor_ms;
+                     if (age < 0.0)   age = 0.0;
+                     if (age > 2000.0) age = 2000.0;
+                     p->last_age_ms.storeRelease((qint64)std::llround(age));
+                  }
+                  else
+                  {
+                     p->last_age_ms.storeRelease(-1);
+                  }
+
                   /* 一次成功就把"连续失败"归零。**失败之后第一次成功**要多记一行 ——
                    * 那正是"自己好起来了没有"这个问题的答案, 而逐次成功记下来是噪音
                    * (一个点一个数, 几分钟就是几万行)。 */

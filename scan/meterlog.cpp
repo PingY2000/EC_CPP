@@ -266,7 +266,10 @@ void MeterLog::onReady(double watts)
    }
 
    Sample s;
-   s.ms    = m_now_ms;                 /* 时刻取这一批的最后一个读数 */
+   s.ms    = m_now_ms;                 /* 曲线/CSV 的时刻: 到齐时刻 (一直如此) */
+   /* 扫描归位用的测量时刻: 真机从 Ophir 的设备时间戳得到动态年龄; 模拟源没有 -> 0 */
+   const qint64 age = (m_src != nullptr) ? m_src->lastSampleAgeMs() : -1;
+   s.meas_ms = (age >= 0) ? m_now_ms - age : 0;
    s.watts = m_acc / (double)m_nsamp;
    s.ok    = true;
    resetBatch();
@@ -350,7 +353,7 @@ void MeterLog::record(const Sample &s)
    m_due_ms = m_now_ms + m_interval;
 
    emit sampleAdded();
-   emit sampled(s.ms, s.watts, s.ok);
+   emit sampled(s.meas_ms > 0 ? s.meas_ms : s.ms, s.watts, s.ok);
 }
 
 void MeterLog::addFollowSample(int64_t ms, double watts)
@@ -358,9 +361,10 @@ void MeterLog::addFollowSample(int64_t ms, double watts)
    /* 外部塞进来的一个点: 不经过取样源, **不写 CSV**, 也不算进 pending/due ——
     * 这条路上根本没有我们的请求。2026-09-29 起扫描不再走它 (见头文件里的说明) */
    Sample s;
-   s.ms    = ms;
-   s.watts = watts;
-   s.ok    = true;
+   s.ms      = ms;
+   s.meas_ms = ms;
+   s.watts   = watts;
+   s.ok      = true;
 
    if (m_v.size() >= kCapacity)
       m_v.removeFirst();

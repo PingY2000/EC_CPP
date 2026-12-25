@@ -78,7 +78,10 @@ public:
     * 一次采样可能要 N 个读数 (见 setAverage), 那时 watts 是那 N 个的平均, 时刻取**最后一个** */
    struct Sample
    {
-      int64_t ms    = 0;     /* 单调钟 (喂进来的那个), 用来画横轴 */
+      int64_t ms    = 0;     /* 单调钟 (喂进来的那个), 用来画横轴 / 写 CSV */
+      int64_t meas_ms = 0;   /* 真机给出设备时间戳时的**测量时刻** (同一个单调钟);
+                              * 0 = 不知道, 调用方退回 ms。连续行进用它归位, 见
+                              * PowerMeter::lastSampleAgeMs()。 */
       double  watts = 0.0;
       bool    ok    = false;
    };
@@ -184,7 +187,10 @@ signals:
     * (清空、裁窗也喊), 这一个只跟着"新到一笔"走 —— 扫描点那笔平均就从这儿取。
     *
     * 于是裁窗与 clear() **都不许喊它**: 拿一批旧样本 (还是假的 ok=true) 去凑一个扫描点,
-    * 是安静地出一个错的数。 */
+    * 是安静地出一个错的数。
+    *
+    * ms 是**测量时刻** (真机有设备时间戳时) 或到齐时刻 (没有时); 曲线的横轴仍用 Sample::ms,
+    * 两者只在真机连续行进时有差别。 */
    void sampled(int64_t ms, double watts, bool ok);
    void stateChanged();                   /* running / hold / 记录开关变了 (按钮可用性) */
    /* 出错了, 原文在 err 里, 同时也留在 lastError()。

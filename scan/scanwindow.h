@@ -262,6 +262,9 @@ private:
    /* 「单点停留」框的特值文本跟着扫描方式变 (2026-10-29, §54.8): 行那两种走法停留 0 是
     * 连续行进, 显示「连续行进」; 随机那两种停留 0 仍然逐点停, 显示 0 ms */
    void syncDwellSpecialText();
+   /* 连续行进启用时把 AUTO 量程默认改成满量程最大的固定档 (2026-12-01)。只在"进入连续"
+    * 这一刻做一次; 用户之后自己选回 AUTO 不再强改。运行中不动 (会停流重开)。 */
+   void maybeApplyContinuousRange();
    /* 功率计那一块框的**全部**判据 (灰不灰 + 哪几行露出来)。只由 refreshEditability() 调 */
    void refreshMeterPanel();
    /* 那一框每拍要跟新的字 (状态行 / 统计 / 计数 / 曲线)。放 refresh() 里, 与可用性分开 */
@@ -513,6 +516,8 @@ private:
     * (infoChanged 或 configFailed); 工作线程自己死了就两条都到不了 —— 那时采集会一直停着,
     * 界面上"采集中"的字还在而数不涨。这个缺口写在这里, 见 refreshMeterPanel 的说明 */
    bool         m_cfgBusy     = false;
+   /* 「连续行进默认固定量程」这一轮是否已经处理过; 离开连续/换设备时复位 */
+   bool         m_contRangeApplied = false;
    /* 真机那几项。选项表由设备给 (探头不同, 能选的波长与量程就不同), 一个都不写死。
     * 每一项没有单独的"那一行"要露/藏: 整块 m_devBox 一起显隐, 而某一项设备根本没有时
     * 它是**空的 + 灰的** (判据在 refreshMeterPanel 里)。

@@ -12,6 +12,8 @@
 #include <QString>
 
 #include <cstdint>
+#include <deque>
+#include <string>
 #include <vector>
 
 #include "busview.h"
@@ -94,6 +96,12 @@ public:
     * **名字不能叫 onFly()**: 类成员会遮住命名空间里的 scan::onFly(p), armRun 里那句
     * `onFly(m_run_p)` 就成了找不到重载的编译错。 */
    bool  onTheFly() const { return m_onfly; }
+   /* 连续行进的滞后补偿 (2026-12-01): 源能报设备时间戳时开启。lagEstimateMs 是观测到的
+    * 总年龄的 p90 (含固定下限), lagDelayMs 是格子指针实际延迟的量 (取滚动最大值 + 余量)。
+    * 界面只读; 0 / false = 这个源没有年龄信息, 走的还是原来的"到齐时刻"逻辑。 */
+   bool  lagCompEnabled() const { return m_lag_on; }
+   int   lagEstimateMs() const;
+   int   lagDelayMs() const { return (int)m_lag_ms; }
    /* 本轮是「随机 (可重复)」: 永远到不了 Done, 只有「暂停」「中止」能停。
     * 界面拿它决定进度那几行怎么写 (pendingPoints 在那一支里会一轮一轮往回跳, 报出来是假话) */
    bool  endless() const { return m_endless; }
@@ -249,13 +257,25 @@ private:
    void advance();                      /* 当前点收尾 → 下一个点 / Done */
 
    /* ---- 连续行进 (2026-10-29, docs/scan_sweep.md §54) ---- */
+   struct OfCand;                       /* 定义在下面 (段内每格一份候选) */
    void beginTraverse();                /* Moving 到位 → 进这一段 (段首先停在中心等一笔) */
    void issueTraverseTarget();          /* 段首那笔到手 → 下发段尾目标, 整段不停车 */
    /* 位置往前走就把当前格收掉、槽位 +1 (判据是"离下一格中心更近" = 过了中点)。
     * 会写 CSV —— 失败时内部已 abort, 调用方接着 return 就行 */
    void syncOnFlyCell(const BusTelem &t);
-   bool finishOnFlyCell(int cell, bool have);   /* false = 写失败, 已 abort */
+   /* 用 "now - m_lag_ms" 的位置推进格子指针; 没开补偿/历史不够时退回当前遥测 */
+   void syncOnFlyCellDelayed(const BusTelem &t);
+   /* 一笔采样按补偿后的位置归到段内哪一格; -1 = 不在任何格的中心窗口里 */
+   int  ofSlotForPos(const std::vector<int> &leg, int32_t px, int32_t py) const;
+   bool finishOnFlyCell(int cell, const OfCand &c);   /* false = 写失败, 已 abort */
    void advanceLeg();                   /* 一段走完 → 下一段 / 整轮结束 */
+
+   /* 位置历史: 每个 tick 记一条; posAt 线性插值. wall_ms 用来写 CSV 的 time_local */
+   void recordPos(int64_t ms, const BusTelem &t);
+   bool posAt(int64_t ms, int32_t *x, int32_t *y, int64_t *wall_ms) const;
+   /* 记一笔观测到的总年龄, 更新 m_lag_ms (只增) */
+   void noteLag(int64_t lag_ms);
+   void clearOfCands();
    /* 这一段沿哪根轴走 (2026-10-29): 0 = X, 1 = Y, -1 = 段太短判不出。行那两种恒为 X;
     * 环形有竖边, 所以要按段问一次 (见 buildSpiralLegs) */
    int  legAxis(const std::vector<int> &leg) const;
@@ -324,13 +344,38 @@ private:
    bool    m_of_stop_wait = false; /* 段尾已到位, 在等"停稳之后到齐"的那一笔 */
    int64_t m_flush_deadline_ms = 0; /* 段首/段末等一笔的期限; 0 = 不在等 */
 
-   /* 当前格的一笔候选采样: 只留离格中心最近的那一笔 (连续行进每格只出一行) */
-   bool     m_of_have = false;
-   double   m_of_watts = 0.0;
-   int32_t  m_of_pos[EM_MAX_AXES] = {0, 0};
-   int64_t  m_of_dist = 0;       /* |pos_x - 格中心 x|, 脉冲 */
-   int64_t  m_of_unix_ms = 0;
-   std::string m_of_time;        /* 与 m_of_unix_ms 同一次 QDateTime */
+   /* 连续行进每格的候选: **一整段每格一份**, 不再只有"当前格"。
+    * 滞后补偿后, 一笔采样可能属于后面的格 (值测量在格子中心, 到齐时指针已经往前走了一点);
+    * 先按补偿后的位置存进它自己的格, 指针走到时再收。 */
+   struct OfCand
+   {
+      bool     have    = false;
+      double   watts   = 0.0;
+      int64_t  dist    = 0;      /* 这一笔离格中心的距离 (两轴较大者) */
+      int32_t  pos[2]  = {0, 0}; /* 补偿后的实测位置 */
+      int64_t  unix_ms = 0;
+      std::string time;          /* 与 unix_ms 同一次 QDateTime */
+   };
+   std::vector<OfCand> m_of_cand; /* 与 m_legs[m_leg_i] 等长 */
+
+   /* 位置历史 (GUI 单调钟 -> 轴位置 + 墙钟), 用来把一笔采样归到**测量时刻**的位置。
+    * 30Hz 下 2048 条 ≈ 68 s, 远大于滞后。 */
+   struct PosHist
+   {
+      int64_t ms      = 0;
+      int64_t wall_ms = 0;
+      int32_t x       = 0;
+      int32_t y       = 0;
+   };
+   std::deque<PosHist> m_pos_hist;
+   static constexpr size_t kPosHistMax = 2048;
+
+   /* 动态滞后 (ms): 到齐时刻 - 测量时刻。m_lag_ms 是格子指针的延迟量, 只增不减
+    * (取滚动最大 + 余量); 多等不会丢数据, 少等才会。 */
+   bool                m_lag_on = false;
+   int64_t             m_lag_ms = 0;
+   std::deque<int64_t> m_lag_hist;
+   static constexpr size_t kLagHistMax = 200;
 
    ArrivalJudge m_judge[EM_MAX_AXES];
    int      m_nsamp = 0;         /* 这一个点已经到齐的采样数 (那个"半份"就在这里) */

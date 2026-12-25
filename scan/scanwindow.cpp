@@ -362,6 +362,105 @@ void ScanWindow::syncDwellSpecialText()
       m_edDwell->setSpecialValueText(want);
 }
 
+static bool isAutoRangeText(const QString &text)
+{
+   return text.contains(QStringLiteral("AUTO"), Qt::CaseInsensitive)
+       || text.contains(QStringLiteral("自动"));
+}
+
+/* 把设备给的那一项量程字 ("30.0mW" / "300uW" / "3.00 mW") 折成 W; 认不出 -> < 0。
+ * 用来在连续行进默认固定量程时挑**满量程最大**的那一档 —— 先保证不饱和。 */
+static double rangeScaleW(const QString &text)
+{
+   const QString s = text.trimmed();
+   int i = 0;
+   while (i < s.size() && (s.at(i).isDigit() || s.at(i) == QLatin1Char('.')
+                           || s.at(i) == QLatin1Char(',')))
+      i++;
+   if (i <= 0)
+      return -1.0;
+
+   QString num = s.left(i);
+   num.replace(QLatin1Char(','), QLatin1Char('.'));
+   bool ok = false;
+   const double v = num.toDouble(&ok);
+   if (!ok || v <= 0.0)
+      return -1.0;
+
+   const QString u = s.mid(i).trimmed().toLower();
+   if (u.startsWith(QStringLiteral("mw"))) return v * 1e-3;
+   if (u.startsWith(QStringLiteral("uw"))) return v * 1e-6;
+   if (u.startsWith(QString(QChar(0x03BC)) + QLatin1Char('w'))) return v * 1e-6; /* µW */
+   if (u.startsWith(QString(QChar(0x00B5)) + QLatin1Char('w'))) return v * 1e-6; /* µW */
+   if (u.startsWith(QStringLiteral("nw"))) return v * 1e-9;
+   if (u == QStringLiteral("w") || u.startsWith(QStringLiteral("w "))) return v;
+   return -1.0;
+}
+
+void ScanWindow::maybeApplyContinuousRange()
+{
+   const bool cont = m_edDwell != nullptr && m_edDwell->value() == 0
+      && !modeRandom(modeFromIndex(m_cbMode != nullptr ? m_cbMode->currentIndex() : 0));
+
+   /* 离开连续: 下一次进入时重新给默认档 */
+   if (!cont)
+   {
+      m_contRangeApplied = false;
+      return;
+   }
+   if (m_contRangeApplied)
+      return;
+
+   /* 运行中/装载态不动设备 (换量程会停流重开); 等下一次 refresh 再说 */
+   if (m_ctl->running() || m_ctl->loaded())
+      return;
+
+   /* 只有真机有量程下拉; 没打开就没有选项表 */
+   if (m_meter != m_ophir || m_ophir == nullptr || !m_ophir->isOpen())
+      return;
+   if (m_cbRange == nullptr || m_cbRange->count() == 0)
+      return;
+
+   /* 用户已经自己选了固定档: 尊重它, 不再换 */
+   if (!isAutoRangeText(m_cbRange->currentText()))
+   {
+      m_contRangeApplied = true;
+      return;
+   }
+
+   /* 选项表由设备给; 挑**满量程最大**的固定档 —— 先保不饱和。选项顺序不假设
+    * (认不出来的项退回"第一个非 AUTO")。 */
+   int    idx   = -1;
+   int    first = -1;
+   double best  = -1.0;
+   for (int i = 0; i < m_cbRange->count(); i++)
+   {
+      if (isAutoRangeText(m_cbRange->itemText(i)))
+         continue;
+      if (first < 0)
+         first = i;
+      const double w = rangeScaleW(m_cbRange->itemText(i));
+      if (w > best)
+      {
+         best = w;
+         idx  = i;
+      }
+   }
+   if (idx < 0)
+      idx = first;
+   if (idx < 0)
+   {
+      m_contRangeApplied = true;   /* 设备只有 AUTO, 没有可换的档 */
+      return;
+   }
+
+   const QString old = m_cbRange->currentText();
+   const QString txt = m_cbRange->itemText(idx);
+   m_cbRange->setCurrentIndex(idx);   /* 触发 onMtrRangeChanged: 停流 -> 改 -> 重开 */
+   m_contRangeApplied = true;
+   hint(QStringLiteral("连续扫描已把量程从 %1 改为 %2。").arg(old, txt), false);
+}
+
 /* 全部参数控件 setEnabled 的**唯一写点**。由 refresh() 每拍调用。
  * 每拍顺手把"有没有改动"重算一遍 (比对是幂等的, 每拍重算比在信号里点灯更难写错)。 */
 void ScanWindow::refreshEditability()
@@ -369,6 +468,8 @@ void ScanWindow::refreshEditability()
    /* 勾选框/ini 那几条路可能改了扫描方式而没走 currentIndexChanged 的那条连接;
     * 这里每拍对一次 (文本没变就什么都不做) */
    syncDwellSpecialText();
+   /* 连续行进默认固定量程: 只在"进入连续"那一刻做一次, 用户之后选 AUTO 不再强改 */
+   maybeApplyContinuousRange();
 
    const bool running = m_ctl->running();
    /* 装载态锁的是 Running 那一批里"这一趟怎么走 / 往哪写"的那些 (GateItem.lock_loaded),
@@ -634,6 +735,9 @@ void ScanWindow::openMeter()
 {
    if (m_mtrOpening)
       return;              /* 防重入: open() 里跑嵌套事件循环, 重试按钮可能被按第二下 */
+
+   /* 新设备/重试: 连续行进的默认量程要重新给一次 */
+   m_contRangeApplied = false;
 
    /* 打开之前先记一下"它本来就是开着的" —— 卡死时按「重试」走的就是这一支:
     * OphirMeter::open() 对已打开的源直接返回 true (ophirmeter.cpp:255), 一趟 COM 都不走,
@@ -2790,6 +2894,9 @@ QWidget *ScanWindow::buildMeterPanel()
       };
       addDevRow(QStringLiteral("波长"), &m_cbWl);
       addDevRow(QStringLiteral("量程"), &m_cbRange);
+      m_cbRange->setToolTip(QStringLiteral(
+         "连续行进时建议用固定量程。\n"
+         "切换量程会让采集短暂停顿。"));
       addDevRow(QStringLiteral("模式"), &m_cbMeasMode);
       /* 滤片状态 (滤片在光路里 / 不在光路里, 手册 §3.6.4.4)。**标签就写 Filter** ——
        * 选项字是设备原话, 而本机 PD300R 报的就是光秃秃的 `OUT` / `IN` (实测, 见自检那条
@@ -4284,6 +4391,8 @@ void ScanWindow::onMtrDeviceChanged(int idx)
    if (m_mtrOpening || m_ctl->running())
       return;                    /* 扫描中那个框本来就是灰的, 这是兜底 (键盘也能到这儿) */
 
+   m_contRangeApplied = false;   /* 换设备: 新设备的 AUTO 也要重新给默认固定档 */
+
    /* **序列号在 data 里, 不在字里** —— 字是「PD300R (s/n: …) · Juno (s/n: …)」那种给人看的
     * 说法 (见 ophirmeter.h 的 deviceLabel), 拿它去开设备是不行的 */
    const QString serial = m_cbMtrDev->itemData(idx).toString();
@@ -4505,6 +4614,18 @@ void ScanWindow::onStartClicked()
 {
    if (m_ctl->running())
       return;
+
+   /* 连续行进: 如果刚从别的走法切过来、refresh 还没来得及跑, 这里补一次默认量程。
+    * 它可能把配置改成"正在切"—— 下面那道闸会挡住这一按。 */
+   maybeApplyContinuousRange();
+
+   /* 功率计正在改配置 (换量程/波长/模式) 时不能起扫: 那一段时间流是停着的,
+    * 第一个点的采样会等空。 */
+   if (m_cfgBusy)
+   {
+      hint(QStringLiteral("正在切换功率计配置, 请稍候。"), false);
+      return;
+   }
 
    /* 这里原来有一道 !m_readPending 的闸, 写着"「读一次」在飞时不能起扫"。2026-09-28 那个
     * 按钮删了, 隐患从根上没了。
@@ -5247,6 +5368,11 @@ void ScanWindow::refresh()
          s += QStringLiteral(" · ") + cad;
          bad = true;
       }
+
+      /* 连续行进的采样滞后 (p90, ms): 只读诊断, 不影响 bad 的颜色 —— 它是"值归到哪一刻"
+       * 的量, 不是通讯故障。 */
+      if (m_ctl->onTheFly() && m_ctl->lagCompEnabled() && m_ctl->lagEstimateMs() > 0)
+         s += QStringLiteral(" · 滞后 %1 ms").arg(m_ctl->lagEstimateMs());
 
       m_lWkc->setText(s);
       m_lWkc->setStyleSheet(bad ? QStringLiteral("color:#ffb020; font-weight:bold")

@@ -40,6 +40,13 @@ public:
    virtual bool open(QString *err)   = 0;
    virtual void close()              = 0;
 
+   /* 这一笔读数"到齐时已经过去了多久" (ms)。**只有真机能给**: Ophir 的 GetData 带设备
+    * 时间戳, 连续行进用它把值归到**测量时刻**的位置, 而不是到齐时刻。
+    * -1 = 不知道 (模拟源 / 这一笔没有年龄); 调用方退回原来的"到齐时刻"行为。
+    * 这里只报**动态部分** (相对本会话最快到齐那一笔的超出量) + 一个固定下限, 见 ophirmeter.cpp。 */
+   virtual bool hasSampleAge() const { return false; }
+   virtual qint64 lastSampleAgeMs() const { return -1; }
+
    /* 恰好会回一次 readingReady 或 readingFailed (排队投递), 非阻塞。
     * 同一时刻只允许一个未决请求 (调用方有两个: ScanController 与界面「读一次」按钮,
     * 靠 ScanWindow 里那条闸协调)。违约不报错, 只会静默分错数或让一边白等到超时。 */

@@ -209,6 +209,10 @@ public:
    void close() override;
    void requestReading() override;
 
+   /* 设备时间戳 -> 这一笔的动态年龄 (见 powermeter.h)。工作线程在 emit 之前写。 */
+   bool   hasSampleAge() const override { return true; }
+   qint64 lastSampleAgeMs() const override;
+
    /* 加锁拷一份。工作线程在写, 界面在读 */
    OphirInfo info() const;
 
