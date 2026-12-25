@@ -134,10 +134,10 @@ cmake --build out/build/hmi-qt-ucrt64 --target scan
 
 ```bash
 PATH="/c/msys64/ucrt64/bin:$PATH" ./bin/scan_selftest.exe
-# ... 2741 passed, 0 failed, 0 skipped
+# ... 3631 passed, 0 failed, 0 skipped
 ```
 
-> **那个数会在 2735 与 2741 之间摆** —— 它取决于**此刻插没插 Ophir 表头**。表头在的时候多跑
+> **那个数会在 3625 与 3631 之间摆** —— 它取决于**此刻插没插 Ophir 表头**。表头在的时候多跑
 > 一组 6 条 (`ophir: live reading through OphirMeter`, 那一组**必须真表头**才能跑: 没有设备时
 > 第二趟 `open()` 直接失败, 走不到那条路上), 表头不在就少 6 条 —— 而那 6 条**不算 skipped**,
 > 只是压根不跑。跑完看一眼输出里有没有那行 `a head is attached`。

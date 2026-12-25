@@ -134,6 +134,14 @@ public:
    /* 已采数据的功率范围 (热力图色标用), 空/失败的点不算数; false = 一点都没采到 */
    bool wattsRange(double *lo, double *hi) const;
 
+   /* 已采数据的**总功率** (功率密度积分, 见 scanplan.h 的 totalPowerWatts): 按 m_plan_p
+    * 那份几何算格子面积, 只计有读数的格。孔径直径 <= 0 / 没有读数 -> false */
+   bool totalPower(double aperture_d_mm, double *out) const;
+
+   /* 当前结果网格里那些读数是什么单位: 新一轮 `start()` 记下功率计当时报的单位, 打开 CSV
+    * 时从表头的 `# meter_unit=` 读回来 (所以离线看 CSV、功率计没开着也答得出来)。空 = 不明 */
+   QString dataUnit() const { return m_data_unit; }
+
    /* 开始新一轮: 新建 CSV (父目录自动建)。过不了 Preflight 就返回 false 并说明 */
    bool start(const QString &csv_path, QString *err);
 
@@ -392,6 +400,7 @@ private:
 
    ScanLog m_log;
    bool    m_stale_csv_name = false;   /* 见 takeStaleCsvName() */
+   QString m_data_unit;                /* 结果网格的读数单位, 见 dataUnit() */
 
    int64_t m_now_ms      = 0;    /* 最近一次 tick 的单调钟 */
    int64_t m_state_ms    = -1;   /* 进入当前状态的时刻 */

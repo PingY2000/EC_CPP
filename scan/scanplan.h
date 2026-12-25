@@ -161,6 +161,26 @@ std::string continuousRunError(const Params &p);
 double resX(const Params &p);
 double resY(const Params &p);
 
+/* ---- 总功率 (功率密度积分) ----
+ *
+ * 探头的有效受光面按**圆形孔径**处理, 界面让操作员填直径 (mm)。把每个测点的读数先
+ * 还原成功率密度 (P / 孔径面积), 再乘它代表的格子面积求和, 得到扫描区域上的总功率:
+ *
+ *   总功率 = Σ [ P(i,j) / A_ap × (res_x × res_y) × wx(i) × wy(j) ]
+ *
+ * A_ap = π × (d / 2)² (mm²)。边界点只代表半格 (wx 或 wy = 1/2), 角点只代表四分之一格
+ * (1/4) —— 网格两端点在区域边界上, 这就是矩形上的梯形积分权重; 一行/一列都按这条算,
+ * 所以 nx = 2 时两点的 wx 都是 1/2。**只计 have != 0 的格** (没采到/失败的点不进和)。
+ *
+ * 纯逻辑, 放这里是为了自检能直接钉住权重与单位。 */
+constexpr double kApertureDMin = 0.0;      /* 0 = 未设置 (界面缺省, 不计算) */
+constexpr double kApertureDMax = 500.0;    /* mm, 与扫描区域上限同量级 */
+
+double apertureAreaMm2(double diameter_mm);  /* d <= 0 / 非有限 -> 0 */
+bool totalPowerWatts(const std::vector<char> &have, const std::vector<double> &watts,
+                     int nx, int ny, double res_x, double res_y,
+                     double aperture_d_mm, double *out);
+
 /* 一根轴上的点数: floor(area/res) + 1。闭区间两端都取。
  *
  * **2026-10-27 起只给旧 CSV / 旧 ini 把 `res_unit=` 折算回点数用**, 以及既有的自检 ——
@@ -251,6 +271,11 @@ int64_t estimatePerPointMs(const Params &p);
  * 数值用 C locale 格式化 (中文列名会被 Excel 按 GBK 打开成乱码)。 */
 std::string csvMetaLines(const Params &p, const std::string &started_iso, int zero_epoch);
 std::string csvColumnHeader();
+
+/* 从扫描 CSV 的表头里取 `# meter_unit=` 的值 (powermeter.cpp 的 meterMetaLines 写的那一行)。
+ * 老文件没有这一行、或写的是 `unknown` -> 空串 (单位不明)。总功率那一路用它:**打开 CSV
+ * 离线查看**时功率计没开着, 实时源报不出单位, 而数据自己是带单位的。 */
+std::string csvMeterUnit(const std::string &text);
 
 struct Row
 {

@@ -95,6 +95,58 @@ double resY(const Params &p)
    return p.area_y_unit / (double)(p.ny - 1);
 }
 
+double apertureAreaMm2(double diameter_mm)
+{
+   if (!(diameter_mm > 0.0) || !std::isfinite(diameter_mm))
+      return 0.0;
+
+   static const double kPi = 3.14159265358979323846;
+   const double r = diameter_mm / 2.0;
+   return kPi * r * r;
+}
+
+bool totalPowerWatts(const std::vector<char> &have, const std::vector<double> &watts,
+                     int nx, int ny, double res_x, double res_y,
+                     double aperture_d_mm, double *out)
+{
+   if (out == nullptr)
+      return false;
+
+   const double ap = apertureAreaMm2(aperture_d_mm);
+   if (!(ap > 0.0) || nx < 2 || ny < 2)
+      return false;
+   if (!(res_x > 0.0) || !(res_y > 0.0) || !std::isfinite(res_x) || !std::isfinite(res_y))
+      return false;
+
+   const size_t n = (size_t)nx * (size_t)ny;
+   if (have.size() != n || watts.size() != n)
+      return false;
+
+   double sum = 0.0;
+   int    nval = 0;
+   for (int iy = 0; iy < ny; iy++)
+   {
+      /* 两端点各代表半格; ny = 2 时两个点都是端点, 两个 1/2 合起来正好一格 */
+      const double wy = (iy == 0 || iy == ny - 1) ? 0.5 : 1.0;
+      for (int ix = 0; ix < nx; ix++)
+      {
+         const size_t k = (size_t)iy * (size_t)nx + (size_t)ix;
+         if (!have[k])
+            continue;
+
+         const double wx = (ix == 0 || ix == nx - 1) ? 0.5 : 1.0;
+         sum += watts[k] * wx * wy;
+         nval++;
+      }
+   }
+
+   if (nval == 0)
+      return false;
+
+   *out = sum * (res_x * res_y) / ap;
+   return true;
+}
+
 int axisCount(double area_unit, double res_unit)
 {
    if (!(area_unit > 0.0) || !(res_unit > 0.0))
@@ -736,6 +788,39 @@ std::string csvMetaLines(const Params &p, const std::string &started_iso, int ze
 
    s += "# started=" + started_iso + "\n";
    return s;
+}
+
+std::string csvMeterUnit(const std::string &text)
+{
+   size_t pos = 0;
+   while (pos <= text.size())
+   {
+      const size_t nl = text.find('\n', pos);
+      std::string line = (nl == std::string::npos) ? text.substr(pos)
+                                                   : text.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r')
+         line.pop_back();
+      if (!line.empty() && line[0] != '#')
+         break;      /* 表头只在开头那一串 `#` 行里 */
+
+      const std::string key = "# meter_unit=";
+      if (line.compare(0, key.size(), key) == 0)
+      {
+         std::string v = line.substr(key.size());
+         /* 值到空白为止 (后面若同一行还有别的键, 不把它带进来) */
+         const size_t sp = v.find_first_of(" \t");
+         if (sp != std::string::npos)
+            v.resize(sp);
+         if (v == "unknown")
+            return std::string();
+         return v;
+      }
+
+      if (nl == std::string::npos)
+         break;
+      pos = nl + 1;
+   }
+   return std::string();
 }
 
 std::string csvRowLine(const Row &r)

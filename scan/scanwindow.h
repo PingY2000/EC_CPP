@@ -92,6 +92,8 @@ private:
    QWidget *buildTopBar();
    QWidget *buildParamPanel();
    QWidget *buildScanPanel();
+   /* 「总功率」: 单独一块框, 摆在「扫描控制」与「扫描参数」之间 (2026-12-25 用户要的摆位) */
+   QWidget *buildTotalPowerPanel();
    QWidget *buildMeterPanel();
    QWidget *buildShadePanel();
    /* 「轴信号」: 一根轴一行, 一行五盏灯 (使能/故障/原点/正限位/负限位) + 最右边那格
@@ -269,6 +271,9 @@ private:
    void refreshMeterPanel();
    /* 那一框每拍要跟新的字 (状态行 / 统计 / 计数 / 曲线)。放 refresh() 里, 与可用性分开 */
    void refreshMeterReadout();
+   /* 「总功率」框里那行结果: 按孔径直径把已采数据做功率密度积分。每拍重算 (结果网格会
+    * 随逐点采集 / 打开 CSV / 重测变), 只在字变了才 setText。 */
+   void refreshTotalPower();
    void refreshAdvWarn();           /* 双反相那行红字 */
 
    /* ---- 内部 ---- */
@@ -469,6 +474,11 @@ private:
    QPushButton *m_btnOpen   = nullptr;
    QLabel      *m_lProg     = nullptr;
    QLabel      *m_lTime     = nullptr;
+   /* 总功率 (2026-12-25): 单独一块「总功率」框里的两行 —— 孔径直径 (mm, 0 = 未设置) 与
+    * 功率密度积分的结果。**结果只显示在这个框里** (用户定的: 不进 CSV 表头, 不改 CSV 格式)。
+    * 直径记进 scan.ini (meter/aperture_d_mm), 与功率计那几个"这台机器怎么看数"的项同型。 */
+   QDoubleSpinBox *m_edApertureD = nullptr;
+   QLabel         *m_lTotalPower = nullptr;
 
    /* ---- 色标 ----
     * 这一框在可用性表里 (PI_SHADE): 里面有两个要记进 scan.ini 的模式 (「自动跟随」与「单位」,

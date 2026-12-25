@@ -253,6 +253,7 @@ void ScanController::resetRunState()
    m_pos_hist.clear();
 
    clearResults();
+   m_data_unit.clear();
 
    /* 当前那份文件已经不再是要写的目标了 —— 窗口那个路径框得换名, 否则下一次「开始扫描」
     * 会把它截断 (见 takeStaleCsvName) */
@@ -395,6 +396,14 @@ bool ScanController::wattsRange(double *lo, double *hi) const
    if (lo != nullptr) *lo = a;
    if (hi != nullptr) *hi = b;
    return true;
+}
+
+bool ScanController::totalPower(double aperture_d_mm, double *out) const
+{
+   /* 用 m_plan_p 而不是 m_p: 结果网格 (m_have / m_watts 与 m_nx / m_ny) 是按
+    * m_plan_p 那份几何建出来的, 两者只在 pushParams() 的瞬间会短暂不同 */
+   return totalPowerWatts(m_have, m_watts, m_nx, m_ny,
+                          resX(m_plan_p), resY(m_plan_p), aperture_d_mm, out);
 }
 
 void ScanController::enter(State s)
@@ -691,6 +700,10 @@ bool ScanController::start(const QString &csv_path, QString *err)
       m_log.close();
       return false;
    }
+
+   /* 与写进表头的是同一个来源 (meterMetaLines 拿的 m_meter->unit()), 只记下来给总功率那一路
+    * 判断 "这一列是不是 W" */
+   m_data_unit = (m_meter != nullptr) ? m_meter->unit() : QString();
    return true;
 }
 
@@ -843,6 +856,9 @@ bool ScanController::loadResume(const QString &csv_path, bool accept_zero_epoch_
    m_bad_wkc = 0;
    m_ord_i   = 0;
    m_load_epoch = m_zero_epoch;   /* 零点世代基线, beginLoadedRun 重查 */
+   /* 这份文件的读数单位: 从表头读, 不看此刻开着的功率计 —— 离线看一份 CSV 时功率计可能
+    * 根本没开, 而且用户之后改测量模式也不该改写这份旧数据的单位 */
+   m_data_unit = QString::fromStdString(csvMeterUnit(text));
 
    enter(State::Loaded);
    return true;

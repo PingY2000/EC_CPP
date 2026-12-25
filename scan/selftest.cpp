@@ -766,6 +766,89 @@ static void test_grid()
  *
  * 六个下拉项的文案与三条真值表钉在这儿 —— 它们同时是 scan.ini 与 CSV 表头里那个数
  * 说出来的东西 (与仓库里钉 6041h bit3 / 轴X / 0xFF02 那些是同一个理由)。 */
+static void test_totalpower()
+{
+   const double kPi = 3.14159265358979323846;
+
+   caseBegin("总功率: 圆形孔径面积 = π × (d/2)²");
+   {
+      checkNear(apertureAreaMm2(0.0), 0.0, "直径 0 (未设置) -> 0");
+      checkNear(apertureAreaMm2(-2.0), 0.0, "负直径 -> 0");
+      checkNear(apertureAreaMm2(2.0), kPi, "d = 2 mm -> π mm²");
+      checkNear(apertureAreaMm2(10.0), 25.0 * kPi, "d = 10 mm -> 25π mm²");
+   }
+
+   caseBegin("总功率: 权重 (内点 1 / 边 1/2 / 角 1/4) 与 孔径面积 折算");
+   {
+      const double d1 = 2.0 / std::sqrt(kPi);      /* 面积正好 1 mm² */
+      std::vector<char>   have(9, 0);
+      std::vector<double> w(9, 0.0);
+      double total = 0.0;
+
+      check(!totalPowerWatts(have, w, 3, 3, 0.5, 0.5, d1, &total),
+            "一个带读数的格都没有 -> false (0 W 与没有数是两回事)");
+
+      have[4] = 1; w[4] = 1.0;
+      check(totalPowerWatts(have, w, 3, 3, 0.5, 0.5, d1, &total), "内点可算");
+      checkNear(total, 0.25, "内点: 1 W × 1 × 0.25 mm² / 1 mm² = 0.25 W");
+
+      have[4] = 0; w[4] = 0.0; have[1] = 1; w[1] = 1.0;
+      check(totalPowerWatts(have, w, 3, 3, 0.5, 0.5, d1, &total), "边界点可算");
+      checkNear(total, 0.125, "边界点: 只有半格");
+
+      have[1] = 0; w[1] = 0.0; have[0] = 1; w[0] = 1.0;
+      check(totalPowerWatts(have, w, 3, 3, 0.5, 0.5, d1, &total), "角点可算");
+      checkNear(total, 0.0625, "角点: 只有四分之一格");
+
+      /* 3×3 全 1 W, 孔径面积 1 mm², 格面积 0.25: 权重和 = (3-1)(3-1) = 4 -> 0.25 × 4 = 1 W */
+      have.assign(9, 1);
+      w.assign(9, 1.0);
+      check(totalPowerWatts(have, w, 3, 3, 0.5, 0.5, d1, &total), "满格可算");
+      checkNear(total, 1.0, "均匀 1 W/格 + 孔径 1 mm² -> 总功率 1 W");
+   }
+
+   caseBegin("总功率: 2×2 网格 / 两轴分辨率不同 / 只计有读数的格");
+   {
+      const double d1 = 2.0 / std::sqrt(kPi);
+      std::vector<char>   have(4, 1);
+      std::vector<double> w(4, 1.0);
+      double total = 0.0;
+
+      check(totalPowerWatts(have, w, 2, 2, 1.0, 1.0, d1, &total), "2×2 可算");
+      checkNear(total, 1.0, "2×2 四点都是角点, 权重和 1 -> 1 W");
+
+      std::vector<char>   have32(6, 1);
+      std::vector<double> w32(6, 1.0);
+      check(totalPowerWatts(have32, w32, 3, 2, 0.5, 2.0, d1, &total), "3×2 可算");
+      checkNear(total, 2.0, "res 0.5×2.0: 格面积 1, 权重和 2 -> 2 W");
+
+      have32[0] = 0; w32[0] = 0.0;
+      check(totalPowerWatts(have32, w32, 3, 2, 0.5, 2.0, d1, &total), "缺一格照算");
+      checkNear(total, 2.0 - 0.25 * 1.0 * 1.0, "缺的是角点: 少 1/4 格");
+   }
+
+   caseBegin("总功率: 孔径 d = 2 mm (面积 π) 与非法输入");
+   {
+      std::vector<char>   have(1, 1);      /* 1×1 只为撑尺寸, 下面按 3×3 测用 */
+      have.assign(9, 0);
+      std::vector<double> w(9, 0.0);
+      have[4] = 1; w[4] = kPi;             /* 内点 P = π W, 格 1×1, A_ap = π -> 1 W */
+      double total = 0.0;
+      check(totalPowerWatts(have, w, 3, 3, 1.0, 1.0, 2.0, &total), "d = 2 可算");
+      checkNear(total, 1.0, "P = π W, 格 1 mm², A_ap = π mm² -> 1 W");
+
+      check(!totalPowerWatts(have, w, 3, 3, 1.0, 1.0, 0.0, &total), "孔径 0 -> false");
+      check(!totalPowerWatts(have, w, 3, 3, 1.0, 1.0, -1.0, &total), "负孔径 -> false");
+      check(!totalPowerWatts(have, w, 3, 3, 1.0, 1.0, 2.0, nullptr), "out 为空 -> false");
+      check(!totalPowerWatts(have, w, 1, 9, 1.0, 1.0, 2.0, &total), "nx < 2 -> false");
+      check(!totalPowerWatts(have, w, 3, 3, 0.0, 1.0, 2.0, &total), "res 0 -> false");
+      std::vector<char>   bad(5, 1);
+      std::vector<double> badw(5, 1.0);
+      check(!totalPowerWatts(bad, badw, 3, 3, 1.0, 1.0, 2.0, &total),
+            "数组尺寸与 nx×ny 不匹配 -> false");
+   }
+}
+
 static void test_randommode()
 {
    caseBegin("random: 六个走法的文案与三条真值表");
@@ -2622,6 +2705,19 @@ static void test_meter_meta()
       checkEq(max_index, -1, "一个点都还没采");
       checkEq(epoch, 3, "zero_epoch 照旧读得回来");
       check(iso == "2026-09-17T10:00:00", "started 照旧读得回来", iso);
+   }
+
+   caseBegin("meter: 从 CSV 表头读回 meter_unit (离线打开 CSV 时总功率靠它判单位)");
+   {
+      check(csvMeterUnit("# scan v1\n# meter_unit=W\n# started=x\nindex\n") == "W",
+            "读到 W");
+      check(csvMeterUnit("# meter_unit=J") == "J", "没有换行也认");
+      check(csvMeterUnit("# meter_unit=W other=1\n") == "W", "值到空白为止");
+      check(csvMeterUnit("# meter_unit=unknown\n").empty(), "unknown → 空 (单位不明)");
+      check(csvMeterUnit("# scan v1\nindex\n").empty(), "老文件没有那一行 → 空");
+      check(csvMeterUnit("").empty(), "空文本 → 空");
+      check(csvMeterUnit("# meter_unit=W\r\n").empty() == false
+            && csvMeterUnit("# meter_unit=W\r\n") == "W", "CRLF 也认");
    }
 }
 
@@ -4995,6 +5091,7 @@ static void test_prefs()
       /* 功率计那一族: 间隔与**曲线时长窗**都是"这台机器怎么看数", 与网卡名同一类 */
       p.meter_interval_ms = 1234;
       p.meter_window_min  = 37;
+      p.aperture_d_mm     = 12.5;
       p.nic = QStringLiteral("\\Device\\NPF_{9A3C1E7B-4D2F-4A18-9C55-6B0E2F7A1D43}");
       p.manual_speed = 12345;
 
@@ -5015,8 +5112,38 @@ static void test_prefs()
       checkEq(b.manual_speed, 12345, "manual speed");
       checkEq(b.meter_interval_ms, 1234, "功率计间隔");
       checkEq(b.meter_window_min, 37, "曲线时长窗 (分钟)");
+      checkNear(b.aperture_d_mm, 12.5, "孔径直径 (mm) 存进去读回来还是它");
       check(b.nic == p.nic, "the Npcap device path survives INI escaping",
             b.nic.toStdString());
+   }
+
+   caseBegin("prefs: 孔径直径手改坏了夹回 [0, kApertureDMax], 缺项是未设置 0");
+   {
+      QTemporaryDir dir;
+      const QString ini = dir.filePath(QStringLiteral("scan.ini"));
+
+      checkNear(prefsLoad(ini).aperture_d_mm, 0.0, "缺项 -> 0 (未设置)");
+
+      {
+         QSettings s(ini, QSettings::IniFormat);
+         s.setValue(QStringLiteral("meter/aperture_d_mm"), -5.0);
+         s.sync();
+      }
+      checkNear(prefsLoad(ini).aperture_d_mm, 0.0, "负数 -> 0");
+
+      {
+         QSettings s(ini, QSettings::IniFormat);
+         s.setValue(QStringLiteral("meter/aperture_d_mm"), 99999.0);
+         s.sync();
+      }
+      checkNear(prefsLoad(ini).aperture_d_mm, kApertureDMax, "超过上限 -> 夹到上限");
+
+      {
+         QSettings s(ini, QSettings::IniFormat);
+         s.setValue(QStringLiteral("meter/aperture_d_mm"), QStringLiteral("abc"));
+         s.sync();
+      }
+      checkNear(prefsLoad(ini).aperture_d_mm, 0.0, "不是数 -> 0");
    }
 
    caseBegin("prefs: 「扫描方式」缺项给缺省, 手改越界夹回来");
@@ -10277,6 +10404,7 @@ int main(int argc, char **argv)
    std::printf("scan selftest -- no hardware, no GUI, hand-driven clock\n\n");
 
    test_grid();
+   test_totalpower();
    test_randommode();
    test_onfly_pure();
    test_csv();

@@ -966,6 +966,49 @@ void ScanWindow::refreshMeterReadout()
    applyShadeUnitUi();
 }
 
+/*
+ * 「总功率」框里那行结果 —— 每拍 30Hz 调 (与 refreshMeterReadout 同一拍)。
+ *
+ * 口径 (用户 2026-12-25 定): 圆形孔径填直径 (mm), 按功率密度积分算: 每点读数 ÷ 孔径面积
+ * × 该点代表的格子面积求和, 边界点半格、角点四分之一格。结果**只显示在这个框里** ——
+ * 不写 CSV 表头, CSV 格式一个字节没动。
+ *
+ * 三种"算不了"各说各的, 但都只写一个「—」+ 一句 tooltip (横幅/红字留给会动仪器的事):
+ *   - 孔径未设置 (0): 请设置孔径直径。
+ *   - 读数单位不是 W (J / dBm / 单位不明): 总功率这个量不成立, 不猜。
+ *   - 还没有任何带读数的格: 也写「—」, 不说"总功率是 0" (0 W 是一个测出来的值)。
+ */
+void ScanWindow::refreshTotalPower()
+{
+   if (m_lTotalPower == nullptr || m_edApertureD == nullptr || m_ctl == nullptr)
+      return;
+
+   const double d = m_edApertureD->value();
+   /* 单位取自**数据本身** (控制器记的: 新一轮来自功率计, 打开 CSV 时来自表头), 不取此刻的
+    * 实时源 —— 离线看 CSV 时功率计没开着, 而改测量模式也不该改写旧数据的单位 */
+   const QString unit = m_ctl->dataUnit();
+
+   QString text = QStringLiteral("—");
+   QString tip;
+
+   double total = 0.0;
+   if (!(d > 0.0))
+      tip = QStringLiteral("请设置孔径直径。");
+   else if (unit != QLatin1String("W"))
+      tip = QStringLiteral("当前数据的单位不是 W, 无法计算总功率。");
+   else if (m_ctl->totalPower(d, &total))
+   {
+      text = powerText(total, unit);
+      tip  = QStringLiteral("各点按 功率 ÷ 孔径面积 × 格子面积 求和, 边界点半格权重。\n"
+                            "只计已有读数的格。");
+   }
+
+   if (m_lTotalPower->text() != text)
+      m_lTotalPower->setText(text);
+   if (m_lTotalPower->toolTip() != tip)
+      m_lTotalPower->setToolTip(tip);
+}
+
 /* 「保存」= 把**这一框**管的字段写进 ini。先读回上次那份, 只覆盖自己管的键 —— 每块框各存
  * 各的, 别的框里还没保存的改动不被顺手固化 (它们的「取消」因此照样退得回去)。
  * 「连接」与关窗那两次落盘不受这条限制: 那两次是"整份都记" (见 saveSettings)。 */
@@ -1627,6 +1670,9 @@ void ScanWindow::buildUi()
     * 由 buildScanPanel() 建 (那一行搬进「扫描控制」了), 而 buildParamPanel() 末尾那张项表
     * 按**指针**收着它们。建序反了, 表里存进去的就是两个空指针 —— 下一拍 setEnabled 直接崩 */
    QWidget *scanPanel  = buildScanPanel();
+   /* 「总功率」也必须在 buildParamPanel() 之前建: loadSettings() 在那一块里把 ini 里的
+    * 孔径直径灌进 m_edApertureD (空指针的话就只能停在未设置) */
+   QWidget *totalPowerPanel = buildTotalPowerPanel();
    QWidget *paramPanel = buildParamPanel();
    QWidget *meterPanel = buildMeterPanel();
 
@@ -1637,6 +1683,8 @@ void ScanWindow::buildUi()
    sv->addWidget(meterPanel);
    /* 扫描控制: 起停与进度, 紧挨着它要用的那一堆参数 */
    sv->addWidget(scanPanel);
+   /* 「总功率」单独一块, 夹在「扫描控制」与「扫描参数」之间 (2026-12-25 用户定的摆位) */
+   sv->addWidget(totalPowerPanel);
    sv->addWidget(paramPanel);
    /* 「回零与找限位」是动作不是参数, 排在参数之后。它找的就是「轴信号」那几盏灯说的那几个
     * 开关, 但那个关系靠字面说得清, 不必靠挨着摆 */
@@ -2770,6 +2818,45 @@ QWidget *ScanWindow::buildScanPanel()
 }
 
 /*
+ * 「总功率」框 (2026-12-25) —— 单独一块, 摆在「扫描控制」与「扫描参数」之间 (用户定的摆位)。
+ *
+ * 用户定的三条口径: 孔径按**圆形直径 (mm)** 填; 总功率 = 各点功率 ÷ 孔径面积 × 格子面积
+ * 求和 (边界点半格、角点四分之一格); 结果**只显示在这个框里**, 不进 CSV。
+ *
+ * 0 = 未设置 (缺省), 不计算也不猜 —— 显示「—」, tooltip 给一句出路。
+ *
+ * **建序**: 必须在 buildParamPanel() 之前建 (loadSettings() 在那一块里跑, 它要把 ini 里
+ * 存的孔径直径灌进 m_edApertureD); 屏幕上摆在 scanPanel 之后、paramPanel 之前。
+ */
+QWidget *ScanWindow::buildTotalPowerPanel()
+{
+   QGroupBox *box = new QGroupBox(QStringLiteral("总功率"), this);
+
+   m_edApertureD = new QDoubleSpinBox(box);
+   m_edApertureD->setRange(kApertureDMin, kApertureDMax);
+   m_edApertureD->setDecimals(3);
+   m_edApertureD->setSingleStep(0.1);
+   m_edApertureD->setSuffix(QStringLiteral(" mm"));
+   m_edApertureD->setSpecialValueText(QStringLiteral("未设置"));
+   m_edApertureD->setValue(kApertureDMin);
+   m_edApertureD->setToolTip(QStringLiteral(
+      "圆形有效受光面的直径 (mm)。\n"
+      "用于按功率密度积分计算总功率。"));
+   connect(m_edApertureD, &QDoubleSpinBox::valueChanged, this,
+           [this](double) { refreshTotalPower(); });
+
+   m_lTotalPower = new QLabel(QStringLiteral("—"), box);
+   m_lTotalPower->setStyleSheet(QStringLiteral("color:#c8ced8;"));
+
+   QFormLayout *f = new QFormLayout(box);
+   f->setContentsMargins(6, 6, 6, 6);
+   f->setSpacing(4);
+   f->addRow(QStringLiteral("孔径直径"), m_edApertureD);
+   f->addRow(QStringLiteral("总功率"), m_lTotalPower);
+   return box;
+}
+
+/*
  * 参数栏里的「功率计」框 —— **一整个面板, 一直露在外面**。
  *
  * 2026-09-28 起这一块只剩三件事: **仪器**(打开没打开、打开的是哪一台) / **实时读数**(一直在采,
@@ -3541,6 +3628,10 @@ void ScanWindow::loadSettings()
    m_edHomeOff[0]->setValue(ecatcmd::home_off_from_pref(pf.home_off_x));
    m_edHomeOff[1]->setValue(ecatcmd::home_off_from_pref(pf.home_off_y));
 
+   /* 孔径直径: prefsLoad 已经把坏值夹回 [0, kApertureDMax], 控件自己也带同一段量程 */
+   if (m_edApertureD != nullptr)
+      m_edApertureD->setValue(pf.aperture_d_mm);
+
    /* 网卡此刻还选不了 (适配器清单是异步到的), 先存着, 到了再选 */
    m_savedNic = pf.nic;
 }
@@ -3769,6 +3860,9 @@ void ScanWindow::saveSettings()
    pf.meter_interval_ms = m_edMtrInterval->value();
    /* 曲线时长 (分钟)。它也是**模式**不是数据 (窗口开多大是操作习惯), 所以记 —— 与间隔同一类 */
    pf.meter_window_min  = m_sbMtrWindow->value();
+   /* 孔径直径 (mm, 0 = 未设置): 与上面同一条, 是"这台机器怎么看数"的习惯项 */
+   if (m_edApertureD != nullptr)
+      pf.aperture_d_mm = m_edApertureD->value();
    pf.meter_csv         = m_edMtrCsv->text().trimmed();
    /* 存的是**序列号** (itemData), 不是那一项的字 —— 字里现在带着型号, 而"上次用的是哪一台"
     * 认的是序列号 (进 ini 的也是它) */
@@ -5674,6 +5768,9 @@ void ScanWindow::refresh()
 
    /* ---- 功率计那一框的字 ---- */
    refreshMeterReadout();
+
+   /* ---- 「总功率」框里的结果 ---- */
+   refreshTotalPower();
 
    /* ---- 采集常开 + 唯一的让位理由。**全仓库只此一处** ----
     *
